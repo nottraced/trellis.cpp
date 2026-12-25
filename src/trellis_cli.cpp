@@ -458,7 +458,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         }
         dt_nrm_bvh = now() - pts; pts = now();
         const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
-        trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh};
+        trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh, mesh.verts.data(), mesh.faces.data()};
         const std::vector<float> no_vp;
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
                                       : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp);

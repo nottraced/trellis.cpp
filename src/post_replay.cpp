@@ -535,7 +535,8 @@ int main(int argc, char** argv) {
     }
     if (!do_bake) { printf("(--no-bake) done\n"); return 0; }
 
-    VoxelPbr vox{&coords, &pbr6, res, do_snap ? &bvh : nullptr};
+    VoxelPbr vox{&coords, &pbr6, res, do_snap ? &bvh : nullptr,
+                 do_snap ? verts.data() : nullptr, do_snap ? faces.data() : nullptr};
     const std::vector<float> no_vp;
     trellis::BakedMesh bm = boxuv
         ? trellis::uv_box_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox)

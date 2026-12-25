@@ -1568,7 +1568,7 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
                     float w0=((py[1]-py[2])*(fx-px[2])+(px[2]-px[1])*(fy-py[2]))/d;
                     float w1=((py[2]-py[0])*(fx-px[2])+(px[0]-px[2])*(fy-py[2]))/d;
                     float w2=1-w0-w1;
-                    if (w0<-0.05f||w1<-0.05f||w2<-0.05f) continue;
+                    if (w0<-0.005f||w1<-0.005f||w2<-0.005f) continue;
                     const float dep = w0*pd[0]+w1*pd[1]+w2*pd[2];
                     const size_t t = (size_t)y*D + x;
                     amin[t]=std::min(amin[t],dep); amax[t]=std::max(amax[t],dep);
@@ -1590,7 +1590,8 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
         int pass = 0;
         auto probe = [&](float uu, float vv, float dep)->bool {
             float fx, fy; dtex(ax, uu, vv, fx, fy);
-            int x = std::min(D-1, std::max(0, (int)fx)), y = std::min(D-1, std::max(0, (int)fy));
+            int x = std::min(D-1, std::max(0, (int)std::floor(fx + 0.5f)));
+            int y = std::min(D-1, std::max(0, (int)std::floor(fy + 0.5f)));
             const size_t t = (size_t)ax*D*D + (size_t)y*D + x;
             return dir == 0 ? (dep >= dmax[t] - eps) : (dep <= dmin[t] + eps);
         };
@@ -1653,8 +1654,9 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
         bfaces[g].push_back({ local(faces[3*f],g), local(faces[3*f+1],g), local(faces[3*f+2],g) }); }
 
     // 3) atlas layout: 12 buckets (6 visible + 6 occluded-layer) in a
-    // 4 (cols) x 3 (rows) grid, aspect-preserving fit + 2px pad
-    const int CW = T/4, CH = T/3, pad = 2;
+    // 4 (cols) x 3 (rows) grid, aspect-preserving fit + 4px pad (8px gutter)
+    const int CW = T/4, CH = T/3;
+    const int pad = std::min(4, std::max(1, std::min(CW, CH) / 16));
     int base_local[12];                                   // output-vertex offset per bucket
     int Vo = 0; for (int g = 0; g < NB; ++g) { base_local[g] = Vo; Vo += (int)bxref[g].size(); }
     out.verts.resize((size_t)Vo*3); out.uv.resize((size_t)Vo*2);
@@ -1722,6 +1724,16 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
                     if (x0 > x1 || y0 > y1) continue;
                     const float d=(py[1]-py[2])*(px[0]-px[2])+(px[2]-px[1])*(py[0]-py[2]);
                     if (std::fabs(d)<1e-9f) continue;
+                    // Unit face normal for facing-filtered voxel snap (avoids bleeding across thin walls).
+                    const float* va = &out.verts[3*idx[0]];
+                    const float* vb = &out.verts[3*idx[1]];
+                    const float* vc = &out.verts[3*idx[2]];
+                    const float e1[3] = { vb[0]-va[0], vb[1]-va[1], vb[2]-va[2] };
+                    const float e2[3] = { vc[0]-va[0], vc[1]-va[1], vc[2]-va[2] };
+                    float fn[3] = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+                    const float fnl = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
+                    const float* fn_ptr = nullptr;
+                    if (fnl > 1e-20f) { fn[0] /= fnl; fn[1] /= fnl; fn[2] /= fnl; fn_ptr = fn; }
                     for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x){
                         const float fx=x+0.5f, fy=y+0.5f;
                         const float w0=((py[1]-py[2])*(fx-px[2])+(px[2]-px[1])*(fy-py[2]))/d;
@@ -1736,8 +1748,8 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
                         if (vs) {
                             float p[3];
                             for (int a = 0; a < 3; ++a)
-                                p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
-                            have = vs->sample(p, s);
+                                p[a] = w0*va[a] + w1*vb[a] + w2*vc[a];
+                            have = vs->sample(p, s, fn_ptr);
                         } else if (!pbr6.empty()) {
                             for (int k = 0; k < 6; ++k)
                                 s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];

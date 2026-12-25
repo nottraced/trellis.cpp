@@ -48,6 +48,10 @@ struct VoxelPbr {
     const std::vector<float>* feats = nullptr;
     int res = 0;
     const TriBvh* snap = nullptr;
+    // Optional raw mesh backing `snap` so VoxSampler can prefer facing triangles
+    // (avoids pulling PBR values from the opposite side of thin walls/straps).
+    const float*   snap_verts = nullptr;
+    const int32_t* snap_faces = nullptr;
     bool ok() const { return coords && feats && res > 0 && !coords->empty(); }
 };
 

@@ -16,13 +16,14 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <unordered_map>
+#include <thread>
 #include <vector>
 
 #ifndef TRELLIS_DECIMATE_SPV_HEADER
@@ -274,37 +275,114 @@ void mem_barrier(VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags ss, 
     vkCmdPipelineBarrier(g.cmd, ss, ds, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-// One simplify round: build CSR adjacency / edges / boundary on the host (byte-for-byte the CPU
-// simplify_round preamble), run the four kernels on the GPU, download verts/faces/vdead/fdead,
-// and compact on the host (drop dead verts + dead/degenerate faces, remap). Mutates verts/faces
-// and V/F in place. Returns false on any Vulkan error (caller then aborts to the CPU path).
+struct DecimTimings {
+    double csr = 0, edges = 0, stage = 0, gpu = 0, dl = 0, compact = 0;
+    int rounds = 0, retries = 0;
+};
+
+inline double qem_now() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+
+// One simplify round: build CSR adjacency / edges / boundary on the host (edges built in
+// parallel directly from CSR with zero hash table!), run QEM/COST/PROPAGATE once on the GPU,
+// then run COLLAPSE with in-place thresh escalation if zero edges collapsed (avoids rebuilding
+// CSR/edges, re-uploading, and re-running kernels 0..2 on empty rounds). When at least one edge
+// collapses, download verts/faces/fdead and compact on the host.
 bool simplify_round_vk(std::vector<float>& verts, int& V, std::vector<int32_t>& faces, int& F,
-                       float lam_len, float lam_skinny, float thresh) {
+                       float lam_len, float lam_skinny, float& thresh, bool& collapsed_any,
+                       DecimTimings& tm) {
+    collapsed_any = false;
+    double t0 = qem_now();
+
     // --- vertex -> incident face adjacency (CSR), exactly as decimate_qem.cpp ---
     std::vector<int32_t> off(V + 1, 0);
-    for (int f = 0; f < F; ++f) for (int k = 0; k < 3; ++k) off[faces[3*f+k] + 1]++;
+    for (int f = 0; f < F; ++f) {
+        off[faces[3*f] + 1]++;
+        off[faces[3*f+1] + 1]++;
+        off[faces[3*f+2] + 1]++;
+    }
     for (int i = 0; i < V; ++i) off[i+1] += off[i];
     std::vector<int32_t> v2f(off[V]);
-    { std::vector<int32_t> cur(off.begin(), off.end() - 1);
-      for (int f = 0; f < F; ++f) for (int k = 0; k < 3; ++k) { int v = faces[3*f+k]; v2f[cur[v]++] = f; } }
-
-    // --- unique undirected edges (e0<e1) + boundary vertices (edge used by a single face) ---
-    std::unordered_map<uint64_t,int> ecount;
-    ecount.reserve((size_t)F * 2);
-    auto ekey = [](int a, int b) -> uint64_t { if (a > b) { int t=a; a=b; b=t; } return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b; };
-    for (int f = 0; f < F; ++f) {
-        int a = faces[3*f], b = faces[3*f+1], c = faces[3*f+2];
-        ecount[ekey(a,b)]++; ecount[ekey(b,c)]++; ecount[ekey(c,a)]++;
+    {
+        std::vector<int32_t> cur(off.begin(), off.end() - 1);
+        for (int f = 0; f < F; ++f) {
+            const int v0 = faces[3*f], v1 = faces[3*f+1], v2 = faces[3*f+2];
+            v2f[cur[v0]++] = f;
+            v2f[cur[v1]++] = f;
+            v2f[cur[v2]++] = f;
+        }
     }
+    double t1 = qem_now();
+    tm.csr += t1 - t0;
+
+    // --- unique undirected edges (e0<e1) + boundary vertices built in parallel from CSR ---
+    // Each undirected edge (a,b) with a<b is emitted strictly by its smaller endpoint `a`,
+    // eliminating the multi-million-node std::unordered_map completely and scaling across cores.
     std::vector<int32_t> boundary((size_t)V, 0);
     std::vector<int32_t> edges;                        // E*2, packed (e0,e1) with e0<e1
-    edges.reserve(ecount.size() * 2);
-    for (auto& kv : ecount) {
-        int a = (int)(kv.first >> 32), b = (int)(kv.first & 0xffffffffu);
-        if (kv.second == 1) { boundary[a] = boundary[b] = 1; }
-        edges.push_back(a); edges.push_back(b);
+    {
+        const int hw = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+        const int nt = (V < 8192) ? 1 : std::min(hw, V);
+        std::vector<std::vector<int32_t>> t_edges((size_t)nt);
+        std::vector<std::vector<int32_t>> t_bnd((size_t)nt);
+        auto build_edges = [&](int tid, int v0, int v1) {
+            auto& le = t_edges[(size_t)tid];
+            auto& lb = t_bnd[(size_t)tid];
+            le.reserve((size_t)(v1 - v0) * 6);
+            std::vector<int32_t> nb;
+            nb.reserve(32);
+            for (int a = v0; a < v1; ++a) {
+                nb.clear();
+                const int j0 = off[a], j1 = off[a + 1];
+                for (int j = j0; j < j1; ++j) {
+                    const int f = v2f[j];
+                    const int x = faces[3*f], y = faces[3*f+1], z = faces[3*f+2];
+                    if (x > a) nb.push_back(x);
+                    if (y > a) nb.push_back(y);
+                    if (z > a) nb.push_back(z);
+                }
+                if (nb.empty()) continue;
+                std::sort(nb.begin(), nb.end());
+                size_t p = 0;
+                while (p < nb.size()) {
+                    const int32_t b = nb[p];
+                    size_t q = p + 1;
+                    while (q < nb.size() && nb[q] == b) ++q;
+                    le.push_back(a);
+                    le.push_back(b);
+                    if (q - p == 1) { lb.push_back(a); lb.push_back(b); }
+                    p = q;
+                }
+            }
+        };
+        if (nt == 1) {
+            build_edges(0, 0, V);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t)nt);
+            const int chunk = (V + nt - 1) / nt;
+            for (int t = 0; t < nt; ++t) {
+                const int v0 = t * chunk, v1 = std::min(V, v0 + chunk);
+                if (v0 >= v1) break;
+                pool.emplace_back(build_edges, t, v0, v1);
+            }
+            for (auto& th : pool) th.join();
+        }
+        size_t total_e = 0;
+        for (const auto& le : t_edges) total_e += le.size();
+        edges.reserve(total_e);
+        for (auto& le : t_edges) {
+            edges.insert(edges.end(), le.begin(), le.end());
+            std::vector<int32_t>().swap(le);
+        }
+        for (const auto& lb : t_bnd)
+            for (int32_t v : lb) boundary[(size_t)v] = 1;
     }
     const int E = (int)edges.size() / 2;
+    double t2 = qem_now();
+    tm.edges += t2 - t1;
 
     // --- device buffer sizes for this round ---
     const VkDeviceSize szVerts = (VkDeviceSize)V * 3 * 4;
@@ -352,6 +430,8 @@ bool simplify_round_vk(std::vector<float>& verts, int& V, std::vector<int32_t>& 
     if (szV2f)   std::memcpy(sp + upV2f,   v2f.data(),      (size_t)szV2f);
     if (szEdges) std::memcpy(sp + upEdges, edges.data(),    (size_t)szEdges);
     std::memcpy(sp + upBnd,   boundary.data(), (size_t)szBnd);
+    double t3 = qem_now();
+    tm.stage += t3 - t2;
 
     // --- descriptor set -> the 12 device buffers ---
     VkDescriptorBufferInfo dbi[B_COUNT]; VkWriteDescriptorSet w[B_COUNT];
@@ -365,6 +445,16 @@ bool simplify_round_vk(std::vector<float>& verts, int& V, std::vector<int32_t>& 
 
     const uint32_t gV = (uint32_t)((V + 255) / 256);
     const uint32_t gE = (uint32_t)((E + 255) / 256);
+
+    auto submit_and_wait = [&]() -> bool {
+        VKCHK(vkEndCommandBuffer(g.cmd));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &g.cmd;
+        VKCHK(vkResetFences(g.dev, 1, &g.fence));
+        VKCHK(vkQueueSubmit(g.queue, 1, &si, g.fence));
+        VKCHK(vkWaitForFences(g.dev, 1, &g.fence, VK_TRUE, UINT64_MAX));
+        return true;
+    };
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -414,30 +504,58 @@ bool simplify_round_vk(std::vector<float>& verts, int& V, std::vector<int32_t>& 
     if (gE) vkCmdDispatch(g.cmd, gE, 1, 1);
     mem_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // Download only vdead first so empty rounds can escalate thresh in-place on the GPU.
+    { VkBufferCopy bc{0, dlVdead, szVdead}; vkCmdCopyBuffer(g.cmd, g.dbuf[B_VDEAD].buf, g.staging.buf, 1, &bc); }
+    if (!submit_and_wait()) return false;
 
-    // download: device -> staging (verts, faces, vdead, fdead)
+    const int32_t* vdead_sp = (const int32_t*)(sp + dlVdead);
+    auto has_any_dead = [&]() -> bool {
+        for (int i = 0; i < V; ++i) if (vdead_sp[i]) return true;
+        return false;
+    };
+
+    while (!has_any_dead()) {
+        if (thresh > 1e12f) {
+            tm.gpu += qem_now() - t3;
+            return true;
+        }
+        thresh *= 10.0f;
+        ++tm.retries;
+        // Kernels 0..2 do not depend on thresh, and no collapse modified verts/faces/vdead/fdead.
+        VKCHK(vkResetCommandBuffer(g.cmd, 0));
+        VKCHK(vkBeginCommandBuffer(g.cmd, &bi));
+        vkCmdBindPipeline(g.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.pipe);
+        vkCmdBindDescriptorSets(g.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.pl, 0, 1, &g.dset, 0, nullptr);
+        pc.kernel = 3; pc.thresh = thresh;
+        vkCmdPushConstants(g.cmd, g.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        if (gE) vkCmdDispatch(g.cmd, gE, 1, 1);
+        mem_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferCopy bc{0, dlVdead, szVdead};
+        vkCmdCopyBuffer(g.cmd, g.dbuf[B_VDEAD].buf, g.staging.buf, 1, &bc);
+        if (!submit_and_wait()) return false;
+    }
+    double t4 = qem_now();
+    tm.gpu += t4 - t3;
+
+    // download remaining mutated mesh buffers: verts, faces, fdead
+    VKCHK(vkResetCommandBuffer(g.cmd, 0));
+    VKCHK(vkBeginCommandBuffer(g.cmd, &bi));
     { VkBufferCopy bc{0, dlVerts, szVerts}; vkCmdCopyBuffer(g.cmd, g.dbuf[B_VERTS].buf, g.staging.buf, 1, &bc); }
     { VkBufferCopy bc{0, dlFaces, szFaces}; vkCmdCopyBuffer(g.cmd, g.dbuf[B_FACES].buf, g.staging.buf, 1, &bc); }
-    { VkBufferCopy bc{0, dlVdead, szVdead}; vkCmdCopyBuffer(g.cmd, g.dbuf[B_VDEAD].buf, g.staging.buf, 1, &bc); }
     { VkBufferCopy bc{0, dlFdead, szFdead}; vkCmdCopyBuffer(g.cmd, g.dbuf[B_FDEAD].buf, g.staging.buf, 1, &bc); }
-    VKCHK(vkEndCommandBuffer(g.cmd));
-
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1; si.pCommandBuffers = &g.cmd;
-    VKCHK(vkResetFences(g.dev, 1, &g.fence));
-    VKCHK(vkQueueSubmit(g.queue, 1, &si, g.fence));
-    VKCHK(vkWaitForFences(g.dev, 1, &g.fence, VK_TRUE, UINT64_MAX));
+    if (!submit_and_wait()) return false;
 
     // read back the mutated mesh + kill flags
     std::memcpy(verts.data(), sp + dlVerts, (size_t)szVerts);
     std::memcpy(faces.data(), sp + dlFaces, (size_t)szFaces);
-    std::vector<int32_t> vdead((size_t)V), fdead((size_t)F);
-    std::memcpy(vdead.data(), sp + dlVdead, (size_t)szVdead);
-    std::memcpy(fdead.data(), sp + dlFdead, (size_t)szFdead);
+    const int32_t* fdead = (const int32_t*)(sp + dlFdead);
+    double t5 = qem_now();
+    tm.dl += t5 - t4;
 
     // --- compact vertices (drop collapsed) + faces (drop deleted/degenerate) -- CPU tail verbatim ---
     std::vector<int> vmap((size_t)V, -1); int nV = 0;
-    for (int i = 0; i < V; ++i) if (!vdead[i]) vmap[i] = nV++;
+    for (int i = 0; i < V; ++i) if (!vdead_sp[i]) vmap[i] = nV++;
     std::vector<float> nv((size_t)nV * 3);
     for (int i = 0; i < V; ++i) if (vmap[i] >= 0) { nv[3*vmap[i]] = verts[3*i]; nv[3*vmap[i]+1] = verts[3*i+1]; nv[3*vmap[i]+2] = verts[3*i+2]; }
     std::vector<int32_t> nf; nf.reserve(faces.size());
@@ -449,6 +567,8 @@ bool simplify_round_vk(std::vector<float>& verts, int& V, std::vector<int32_t>& 
     }
     V = nV; F = (int)nf.size() / 3;
     verts.swap(nv); faces.swap(nf);
+    collapsed_any = true;
+    tm.compact += qem_now() - t5;
     return true;
 }
 
@@ -475,13 +595,16 @@ bool decimate_qem_vk(const std::vector<float>& in_verts, int V0,
 
     float thresh = 1e-8f;
     const float lam_len = 1e-2f, lam_skinny = 1e-3f;
-    int prevF = F, stalls = 0;
+    int prevF = F;
+    DecimTimings tm;
     for (int round = 0; round < 400 && F > target_faces; ++round) {
-        if (!simplify_round_vk(verts, V, faces, F, lam_len, lam_skinny, thresh)) return false;
+        bool collapsed_any = false;
+        if (!simplify_round_vk(verts, V, faces, F, lam_len, lam_skinny, thresh, collapsed_any, tm)) return false;
+        ++tm.rounds;
+        if (!collapsed_any) break;   // thresh exceeded 1e12f with zero collapses left
         if (F <= target_faces) break;
         int removed = prevF - F;
-        if (removed <= 0) { if (++stalls >= 2) { thresh *= 10.0f; stalls = 0; } }
-        else { stalls = 0; if ((float)removed / prevF < 1e-2f) thresh *= 10.0f; }
+        if (removed <= 0 || (float)removed / prevF < 1e-2f) thresh *= 10.0f;
         prevF = F;
         if (thresh > 1e12f) break;   // fully collapsed within tolerance; stop escalating
     }
@@ -496,8 +619,9 @@ bool decimate_qem_vk(const std::vector<float>& in_verts, int V0,
     for (int i = 0; i < V; ++i) if (used[i] >= 0) { ov[3*used[i]] = verts[3*i]; ov[3*used[i]+1] = verts[3*i+1]; ov[3*used[i]+2] = verts[3*i+2]; }
     of.resize((size_t)F * 3);
     for (int f = 0; f < F; ++f) for (int k = 0; k < 3; ++k) of[3*f+k] = used[faces[3*f+k]];
-    printf("  decimate_qem_vk(target=%d): V %d->%d, F %d->%d (thresh=%.1e)\n",
-           target_faces, V0, nV, F0, F, (double)thresh);
+    printf("  decimate_qem_vk(target=%d): V %d->%d, F %d->%d (rounds=%d, retries=%d, thresh=%.1e) [csr=%.2fs edges=%.2fs stage=%.2fs gpu=%.2fs dl=%.2fs compact=%.2fs]\n",
+           target_faces, V0, nV, F0, F, tm.rounds, tm.retries, (double)thresh,
+           tm.csr, tm.edges, tm.stage, tm.gpu, tm.dl, tm.compact);
     fflush(stdout);
     return true;
 }

@@ -12,6 +12,8 @@ struct VoxSampler {
     const std::vector<float>* feats;
     int res;
     const TriBvh* snap;
+    const float* snap_verts;
+    const int32_t* snap_faces;
     // Mask each coordinate to 20 bits so negative coordinates during neighbor/fallback
     // probes cannot bleed into upper bits (and top 4 bits stay 0, keeping UINT64_MAX free).
     static inline uint64_t key(int x, int y, int z) {
@@ -19,7 +21,9 @@ struct VoxSampler {
                ((uint64_t)(uint32_t)(y & 0xFFFFF) << 20) |
                (uint64_t)(uint32_t)(z & 0xFFFFF);
     }
-    explicit VoxSampler(const VoxelPbr& v) : feats(v.feats), res(v.res), snap(v.snap) {
+    explicit VoxSampler(const VoxelPbr& v)
+        : feats(v.feats), res(v.res), snap(v.snap),
+          snap_verts(v.snap_verts), snap_faces(v.snap_faces) {
         map.reserve(v.coords->size());
         for (size_t i = 0; i < v.coords->size(); ++i) {
             const auto& c = (*v.coords)[i];
@@ -47,10 +51,36 @@ struct VoxSampler {
         for (int k = 0; k < 6; ++k) out[k] = acc[k] / wsum;
         return true;
     }
-    bool sample(const float p[3], float out[6]) const {
+    struct FacingFilter {
+        const float* verts;
+        const int32_t* faces;
+        float n[3];
+        float min_dot;
+        static bool accept(void* ctx, int32_t f, const float[3]) {
+            const FacingFilter* c = (const FacingFilter*)ctx;
+            const int32_t* hf = &c->faces[3*(size_t)f];
+            const float* a = &c->verts[3*(size_t)hf[0]];
+            const float* b = &c->verts[3*(size_t)hf[1]];
+            const float* d = &c->verts[3*(size_t)hf[2]];
+            const float e1[3] = { b[0]-a[0], b[1]-a[1], b[2]-a[2] };
+            const float e2[3] = { d[0]-a[0], d[1]-a[1], d[2]-a[2] };
+            const float fn[3] = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+            const float len = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
+            if (len <= 1e-20f) return false;
+            const float dot = fn[0]*c->n[0] + fn[1]*c->n[1] + fn[2]*c->n[2];
+            return std::fabs(dot) >= c->min_dot * len;
+        }
+    };
+    bool sample(const float p[3], float out[6], const float* normal_hint = nullptr) const {
         if (trilinear(p, out)) return true;
         if (snap) {
-            const TriBvh::Hit h = snap->closest(p, 8.0f / res);
+            const float max_d = 8.0f / res;
+            if (normal_hint && snap_verts && snap_faces) {
+                FacingFilter flt{ snap_verts, snap_faces, {normal_hint[0], normal_hint[1], normal_hint[2]}, 0.2588f };
+                const TriBvh::Hit hf = snap->closest_filtered(p, &FacingFilter::accept, &flt, max_d);
+                if (hf.face >= 0 && trilinear(hf.point, out)) return true;
+            }
+            const TriBvh::Hit h = snap->closest(p, max_d);
             if (h.face >= 0 && trilinear(h.point, out)) return true;
         }
         int b[3];
