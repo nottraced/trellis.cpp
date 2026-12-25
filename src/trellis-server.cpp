@@ -44,10 +44,10 @@
 // directory is resolved once; each request runs the full pipeline via trellis_run()
 // (per-stage load/free, like trellis-cli) on a single worker thread, in arrival order.
 // Keeping the process resident avoids re-initializing the GPU backend on every request.
+#include "httplib.h"
 #include "trellis_args.h"
 #include "trellis_run.h"
 #include "retopo_process.h"
-#include "httplib.h"
 
 #include <atomic>
 #include <chrono>
