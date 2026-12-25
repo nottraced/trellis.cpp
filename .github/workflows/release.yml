@@ -198,6 +198,18 @@ jobs:
           echo "$PWD/rocm/bin" >> "$GITHUB_PATH"
           echo "$PWD/rocm/lib/llvm/bin" >> "$GITHUB_PATH"
 
+      - name: Apply ggml RDNA2 FA patch (Vulkan)
+        if: matrix.backend == 'vulkan'
+        shell: bash
+        run: |
+          set -e
+          if [ -f patches/ggml-rdna2-fa.patch ]; then
+            PATCH="$PWD/patches/ggml-rdna2-fa.patch"
+            git -C thirdparty/ggml apply --check "$PATCH"
+            git -C thirdparty/ggml apply "$PATCH"
+            echo "Applied patches/ggml-rdna2-fa.patch"
+          fi
+
       - name: Configure & build
         shell: bash
         run: |

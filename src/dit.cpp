@@ -163,12 +163,19 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
                            : std::getenv("TRELLIS_FA_F32") ? false
                            : std::getenv("TRELLIS_FA_FAST") ? true
                            : model_backend_is_htp(m);
+        // Decoupled K/V precision switch: TRELLIS_FA_F16KV=1 uses F16 K/V (unlocking the FP16/dot2
+        // FA shader instead of BF16->FP32 fallback) while keeping GGML_PREC_F32 accumulation.
+        static const bool fa_f16kv = []() {
+            const char* e = std::getenv("TRELLIS_FA_F16KV");
+            return e && e[0] && e[0] != '0';
+        }();
+        const bool kv_f16 = fa_fast || fa_f16kv;
         const int64_t KQ_STRIDE = 256;
-        auto prep_kv = [&](T* x) {                              // -> [hd, Lk_pad, nh] BF16
+        auto prep_kv = [&](T* x) {                              // -> [hd, Lk_pad, nh] BF16/F16
             T* p = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));   // [hd, Lk, nh] F32
             const int64_t pad = (KQ_STRIDE - (p->ne[1] % KQ_STRIDE)) % KQ_STRIDE;
             if (pad) p = ggml_pad(c, p, 0, (int)pad, 0, 0);        // zero-pad key dim
-            return ggml_cast(c, p, fa_fast ? GGML_TYPE_F16 : GGML_TYPE_BF16);
+            return ggml_cast(c, p, kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16);
         };
         T* qf = ggml_cont(c, ggml_permute(c, q, 0, 2, 1, 3));  // [hd, Lq, nh]
         if (qf->type != GGML_TYPE_F32) qf = ggml_cast(c, qf, GGML_TYPE_F32);
