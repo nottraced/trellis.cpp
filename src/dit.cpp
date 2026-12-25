@@ -241,23 +241,46 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
     int64_t budget = kAttnChunkBytes;
     if (const char* e = getenv("TRELLIS_ATTN_CHUNK_MB")) budget = atoll(e) * 1024 * 1024;
     const int64_t per_q = Lk * nh * 4;                          // one query's score column
-    int64_t nq = std::max<int64_t>(1, budget / std::max<int64_t>(per_q, 1));
+    int64_t nq_max = std::max<int64_t>(1, budget / std::max<int64_t>(per_q, 1));
     // Floor on the chunk size: each chunk adds ~8 nodes and a whole 30-block DiT with two
     // attentions per block is built as ONE graph, so an unbounded chunk count exhausts the
     // ggml context (ggml_new_object: not enough space). Hitting this cap costs memory, not
     // correctness -- query chunking is bit-exact either way (no reduction crosses queries).
     constexpr int64_t kMaxAttnChunks = 32;
-    if (nq * kMaxAttnChunks < Lq) nq = (Lq + kMaxAttnChunks - 1) / kMaxAttnChunks;
+    if (nq_max * kMaxAttnChunks < Lq) nq_max = (Lq + kMaxAttnChunks - 1) / kMaxAttnChunks;
+    // Balance chunks evenly instead of leaving a tiny tail chunk (e.g. N=4851 -> 4611 + 240,
+    // where n=240 triggers ggml-vulkan's split_k path on V*KQ and stalled RX 6700 XT ~15x).
+    const int64_t n_chunks = (Lq + nq_max - 1) / nq_max;
+    int64_t nq = (Lq + n_chunks - 1) / n_chunks;
     if (nq >= Lq) nq = Lq;                                      // small attn: single chunk, no concat
+
+    // Opt-in FP16 inputs for Q*K^T and V*P in the exact SDPA path (default off for A/B).
+    // Softmax stays F32 and both matmuls accumulate in F32 (GGML_PREC_F32) to avoid the
+    // half-precision accumulation drift on large HR KV sums. V is power-of-two scaled
+    // before the F16 cast to stay inside ±65504.
+    static const bool attn_f16 = []() {
+        const char* e = std::getenv("TRELLIS_ATTN_F16");
+        return e && e[0] && e[0] != '0';
+    }();
+    constexpr float kAttnVScale = 1.0f / 256.0f;
+    T* k2_mm = attn_f16 ? ggml_cast(c, k2, GGML_TYPE_F16) : k2;
+    T* v2_mm = attn_f16 ? ggml_cast(c, ggml_scale(c, v2, kAttnVScale), GGML_TYPE_F16) : v2;
 
     T* out = nullptr;
     for (int64_t q0 = 0; q0 < Lq; q0 += nq) {
         const int64_t n = std::min(nq, Lq - q0);
         T* qc = (n == Lq) ? q2 : ggml_cont(c, ggml_view_3d(c, q2, hd, n, nh,
                                 q2->nb[1], q2->nb[2], (size_t)q0 * q2->nb[1]));   // [hd, n, nh]
-        T* kq = ggml_mul_mat(c, k2, qc);                        // [Lk, n, nh]
+        T* qc_mm = attn_f16 ? ggml_cast(c, qc, GGML_TYPE_F16) : qc;
+        T* kq = ggml_mul_mat(c, k2_mm, qc_mm);                  // [Lk, n, nh] F32
+        if (attn_f16) ggml_prec_set_acc(kq, GGML_PREC_F32);
         kq = ggml_soft_max_ext(c, kq, nullptr, scale, 0.0f);
-        T* kqv = ggml_mul_mat(c, v2, kq);                       // [hd, n, nh]
+        T* kq_mm = attn_f16 ? ggml_cast(c, kq, GGML_TYPE_F16) : kq;
+        T* kqv = ggml_mul_mat(c, v2_mm, kq_mm);                 // [hd, n, nh] F32
+        if (attn_f16) {
+            ggml_prec_set_acc(kqv, GGML_PREC_F32);
+            kqv = ggml_scale(c, kqv, 1.0f / kAttnVScale);
+        }
         kqv = ggml_cont(c, ggml_permute(c, kqv, 0, 2, 1, 3));   // [hd, nh, n]
         T* o = ggml_reshape_2d(c, kqv, d_model, n);             // [d_model, n]
         out = out ? ggml_concat(c, out, o, 1) : o;

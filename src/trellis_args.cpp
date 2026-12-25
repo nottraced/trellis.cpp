@@ -231,6 +231,9 @@ void print_usage(const char* argv0, bool server) {
         "      --steps N           flow sampler steps (default 12). Lower is faster and\n"
         "                          rougher; useful for backend bring-up, where a CPU and\n"
         "                          an NPU run at the same N stay directly comparable.\n"
+        "      --ss-steps N        override sparse-structure flow steps (else --steps / 12)\n"
+        "      --shape-steps N     override shape SLAT flow steps       (else --steps / 12)\n"
+        "      --tex-steps N       override texture SLAT flow steps     (else --steps / 12)\n"
         "      --res 512|1024|1536 geometry resolution\n"
         "      --max-tokens N      HR token budget              (default 49152)\n"
         "      --bg-removal MODE   threshold | birefnet   (default: auto -- a pre-matted\n"
@@ -257,6 +260,7 @@ void print_usage(const char* argv0, bool server) {
         "      --normal-map on|off bake a tangent-space normal map from the dense remeshed\n"
         "                          shell onto the decimated mesh (3rd GLB texture; default off)\n"
         "      --dump-bg           also write the background-removal cutout as <out>_cutout.png\n"
+        "      --dump-tex          also write <out>_base.png / _normal.png (TRELLIS_DUMP_TEX=1)\n"
         "      --dump-post PATH    write the raw decoded mesh + sparse PBR volume to PATH and\n"
         "                          exit (skips remesh/decimate/UV/bake/GLB) -- for external\n"
         "                          post-processing pipelines\n"
@@ -365,13 +369,27 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "-t" || a == "--threads") { const char* v = need(a.c_str()); if (!v) return false; p.threads = atoi(v); }
         else if (a == "-v" || a == "--verbose") { p.verbose = true; }
         else if (a == "--steps")                { const char* v = need(a.c_str()); if (!v) return false; p.steps = atoi(v); }
+        else if (a == "--ss-steps")             { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.ss_steps) || p.ss_steps < 0) return false; }
+        else if (a == "--shape-steps")          { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.shape_steps) || p.shape_steps < 0) return false; }
+        else if (a == "--tex-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.tex_steps) || p.tex_steps < 0) return false; }
         else if (a == "--sched")                { const char* v = need(a.c_str()); if (!v) return false;
                                                   if (strcmp(v, "on") == 0 || strcmp(v, "1") == 0) p.sched = 1;
                                                   else if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0) p.sched = 0;
                                                   else { fprintf(stderr, "[trellis] --sched expects on or off\n"); return false; } }
         else if (a == "--vulkan-fallback")      { p.vulkan_fallback = 1; }
         else if (a == "--no-vulkan-fallback")   { p.vulkan_fallback = 0; }
-        else if (a == "-s" || a == "--seed")    { const char* v = need(a.c_str()); if (!v) return false; p.seed = (uint32_t)atoi(v); }
+        else if (a == "-s" || a == "--seed")    { const char* v = need(a.c_str()); if (!v) return false;
+                                                  if (!v[0] || v[0] == '-') {
+                                                      fprintf(stderr, "[trellis] --seed must be an integer in 0..4294967295\n");
+                                                      return false;
+                                                  }
+                                                  char* end = nullptr; errno = 0;
+                                                  const unsigned long long s = std::strtoull(v, &end, 10);
+                                                  if (end == v || *end || errno == ERANGE || s > UINT32_MAX) {
+                                                      fprintf(stderr, "[trellis] --seed must be an integer in 0..4294967295\n");
+                                                      return false;
+                                                  }
+                                                  p.seed = (uint32_t)s; }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
         else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false;
@@ -400,6 +418,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   else if (std::strcmp(v,"off")==0 || std::strcmp(v,"0")==0 || std::strcmp(v,"false")==0) p.normal_map = 0;
                                                   else { fprintf(stderr, "[trellis] --normal-map must be on or off\n"); return false; } }
         else if (a == "--dump-bg")              { p.dump_bg = true; }
+        else if (a == "--dump-tex")             { p.dump_tex = true; }
         else if (a == "--bg-only")              { p.bg_only = true; p.dump_bg = true; }
         else if (a == "--retopo")               { const char* g=need(a.c_str()); if (!g) return false;
                                                   const char* f=need(a.c_str()); if (!f) return false;

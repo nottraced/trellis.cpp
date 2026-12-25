@@ -458,14 +458,26 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                                         /*use_webp=*/cfg.webp != 0,
                                         bm.nrm.empty() ? nullptr : bm.nrm.data(),
                                         bm.tangents.empty() ? nullptr : bm.tangents.data());
-            std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
-            stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
-            if (!bm.nrm.empty()) {
-                std::string ntex = outglb.substr(0, outglb.find_last_of('.')) + "_normal.png";
-                stbi_write_png(ntex.c_str(), bm.T, bm.T, 4, bm.nrm.data(), bm.T*4);
+            static const bool dump_tex_env = []() {
+                const char* e = std::getenv("TRELLIS_DUMP_TEX");
+                return e && e[0] && e[0] != '0';
+            }();
+            const bool write_png_dump = cfg.dump_tex || dump_tex_env;
+            std::string tex_note;
+            if (write_png_dump) {
+                std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
+                stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
+                tex_note += ", +" + tex;
+                if (!bm.nrm.empty()) {
+                    std::string ntex = outglb.substr(0, outglb.find_last_of('.')) + "_normal.png";
+                    stbi_write_png(ntex.c_str(), bm.T, bm.T, 4, bm.nrm.data(), bm.T*4);
+                    tex_note += ", +normal map";
+                }
+            } else if (!bm.nrm.empty()) {
+                tex_note += ", +normal map";
             }
             textured = true;
-            printf("      textured GLB (atlas %d, +%s%s)\n", bm.T, tex.c_str(), bm.nrm.empty() ? "" : ", +normal map");
+            printf("      textured GLB (atlas %d%s)\n", bm.T, tex_note.c_str());
         } else printf("      uv_bake failed; falling back to vertex colors\n");
     }
     if (cfg.retopo && !textured) {
@@ -578,7 +590,8 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
                 }
                 return run->forward(x64, ts, c);
             };
-            trellis::SamplerParams sp; sp.steps = (cfg.steps > 0 ? cfg.steps : 12); sp.guidance_strength = 1.0f; sp.guidance_rescale = 0.0f; sp.gi0 = 0.6f; sp.gi1 = 0.9f; sp.rescale_t = 3.0f;
+            trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.tex_steps, cfg.steps); sp.guidance_strength = 1.0f; sp.guidance_rescale = 0.0f; sp.gi0 = 0.6f; sp.gi1 = 0.9f; sp.rescale_t = 3.0f;
+            printf("      [tex] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, tN); fflush(stdout);
             texlat = trellis::sample_flow(fwd, noise((size_t)32 * tN),
                                           trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
             delete run; m.free();
@@ -694,7 +707,8 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
             trellis::DitRunner* run = trellis::make_dense_runner(m, p, 16, Lc);
             trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
-            trellis::SamplerParams sp; sp.steps = (cfg.steps > 0 ? cfg.steps : 12); sp.guidance_strength = cfg.gss; sp.guidance_rescale = 0.7f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 5.0f;
+            trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.ss_steps, cfg.steps); sp.guidance_strength = cfg.gss; sp.guidance_rescale = 0.7f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 5.0f;
+            printf("      [ss] steps=%d gs=%.2f\n", sp.steps, sp.guidance_strength); fflush(stdout);
             vector<float> z = trellis::sample_flow(fwd, noise(8 * 4096),
                                                    trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
             delete run; m.free();
@@ -717,7 +731,8 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
             trellis::DitRunner* run = trellis::make_sparse_runner(m, p, coords, Lc);
             trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
-            trellis::SamplerParams sp; sp.steps = (cfg.steps > 0 ? cfg.steps : 12); sp.guidance_strength = cfg.gsh; sp.guidance_rescale = 0.5f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 3.0f;
+            trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.shape_steps, cfg.steps); sp.guidance_strength = cfg.gsh; sp.guidance_rescale = 0.5f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 3.0f;
+            printf("      [shape] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, n); fflush(stdout);
             vector<float> sn = trellis::sample_flow(fwd, noise((size_t)32 * n),
                                                     trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
             delete run; m.free();
@@ -1361,7 +1376,8 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         if (pix) pc = build_proj(16, 512, 0, p.proj_ch, nullptr);
         trellis::DitRunner* run = trellis::make_dense_runner(m, p, 16, Lc);
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
-        trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=cfg.gss; sp.guidance_rescale=0.7f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=5.0f;
+        trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.ss_steps, cfg.steps); sp.guidance_strength=cfg.gss; sp.guidance_rescale=0.7f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=5.0f;
+        printf("      [ss] steps=%d gs=%.2f\n", sp.steps, sp.guidance_strength); fflush(stdout);
         vector<float> z;
         if (mv_on(1)) {
             const vector<float> w = trellis::view_weights_dense(16, views, blend);
@@ -1419,7 +1435,8 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         if (pix) pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
         trellis::DitRunner* run = trellis::make_sparse_runner(m, p, cds, lc);
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
-        trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=cfg.gsh; sp.guidance_rescale=0.5f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=3.0f;
+        trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.shape_steps, cfg.steps); sp.guidance_strength=cfg.gsh; sp.guidance_rescale=0.5f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=3.0f;
+        printf("      [shape] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, n); fflush(stdout);
         vector<float> sn;
         if (mv_on(2)) {
             const int rr = blend.ref_norm() ? (ref_res > 0 ? ref_res : flow_model_resolution(path)) : 0;
@@ -1547,7 +1564,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         // open cracks make the narrow-band in/out test ambiguous and leak holes into the
         // remeshed surface (ours had ~30x the reference's boundary edges without this).
         const int nh = trellis::fill_holes(mesh.verts, mesh.faces, 3e-2f);
-        if (nh) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
+        if (nh > 0) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
     }
     if (const char* dp = std::getenv("TRELLIS_DUMP_DECMESH")) {   // pre-remesh decoded mesh (int V,F,verts,faces) for remesh A/B
         FILE* f = fopen(dp, "wb"); if (f) { int v=mesh.V(), fc=mesh.F();
@@ -1631,7 +1648,8 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                 }
                 return run->forward(x64, ts, c);
             };
-            trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=1.0f; sp.guidance_rescale=0.0f; sp.gi0=0.6f; sp.gi1=0.9f; sp.rescale_t=3.0f;
+            trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.tex_steps, cfg.steps); sp.guidance_strength=1.0f; sp.guidance_rescale=0.0f; sp.gi0=0.6f; sp.gi1=0.9f; sp.rescale_t=3.0f;
+            printf("      [tex] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, tN); fflush(stdout);
             if (mv_on(4)) {
                 const int rr = blend.ref_norm() ? flow_model_resolution(tflow) : 0;
                 const vector<float> w = trellis::view_weights_sparse(tcoords, tgrid, views, blend, rr);

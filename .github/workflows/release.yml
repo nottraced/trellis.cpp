@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to attach binaries to (e.g. v0.9.0)"
-        required: true
-        default: "v0.9.1"
+        description: "Optional release tag to attach binaries to (empty = artifact only)"
+        required: false
+        default: ""
       verify_windows_retopo:
         description: "Build and smoke-test optional Windows retopology without uploading assets"
         type: boolean
@@ -68,14 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: linux,   backend: vulkan, runner: ubuntu-22.04 }
-          - { os: linux,   backend: cuda,   release_backend: cuda,   cuda_version: "13.1.0", cuda_archs: "75;80;86;89;90;120", runner: ubuntu-22.04 }
-          - { os: linux,   backend: cuda,   release_backend: cuda12, cuda_version: "12.9.1", cuda_archs: "60;61;70",          runner: ubuntu-22.04 }
-          - { os: linux,   backend: rocm,   runner: ubuntu-22.04,  experimental: true }
           - { os: windows, backend: vulkan, runner: windows-2022 }
-          - { os: windows, backend: cuda,   release_backend: cuda,   cuda_version: "13.1.0", cuda_archs: "75;80;86;89;90;120", runner: windows-2022, experimental: true }
-          - { os: windows, backend: cuda,   release_backend: cuda12, cuda_version: "12.9.1", cuda_archs: "60;61;70",          runner: windows-2022, experimental: true }
-          - { os: windows, backend: rocm,   runner: windows-2022, experimental: true }
 
     steps:
       - uses: actions/checkout@v4
@@ -228,8 +221,8 @@ jobs:
             FLAGS="$FLAGS -DGGML_OPENMP=OFF"
           fi
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release $FLAGS ${SPIRV_HEADERS_ROOT:+-DCMAKE_PREFIX_PATH=$SPIRV_HEADERS_ROOT}
-          # Ship both the resident HTTP server and the one-shot CLI (issue #15).
-          cmake --build build --target trellis-server trellis-cli -j
+          # Ship the resident HTTP server, one-shot CLI (issue #15), and post-replay.
+          cmake --build build --target trellis-server trellis-cli post-replay -j
 
       - name: Package
         shell: bash
@@ -241,6 +234,7 @@ jobs:
           if [ "${{ matrix.os }}" = "windows" ]; then
             cp "$BIN_DIR/trellis-server.exe" dist/
             cp "$BIN_DIR/trellis-cli.exe" dist/
+            if [ -f "$BIN_DIR/post-replay.exe" ]; then cp "$BIN_DIR/post-replay.exe" dist/; fi
             cp "$BIN_DIR"/*.dll dist/ 2>/dev/null || true
             if [ "${{ matrix.backend }}" = "cuda" ]; then
               # $CUDA_PATH is a Windows path (backslashes/spaces) that breaks bash
@@ -282,7 +276,15 @@ jobs:
           fi
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
 
+      - name: Upload Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trellis-${{ matrix.release_backend || matrix.backend }}-${{ matrix.os }}-x64
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
       - name: Resolve release tag
+        if: github.event_name == 'release' || inputs.release_tag != ''
         id: tag
         shell: bash
         run: |
@@ -293,6 +295,7 @@ jobs:
           fi
 
       - name: Upload to release
+        if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -304,7 +307,7 @@ jobs:
   #   trellis-studio-linux-x86_64.AppImage / trellis-studio-linux-amd64.deb
   #   trellis-studio-windows-x64.msi
   studio:
-    if: github.event_name != 'workflow_dispatch' || inputs.verify_windows_retopo != true
+    if: false
     name: ${{ matrix.os }} · Trellis Studio app
     runs-on: ${{ matrix.runner }}
     strategy:

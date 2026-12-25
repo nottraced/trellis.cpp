@@ -100,6 +100,7 @@ struct TrellisParams {
     bool voxply = false;        // dump out/myvox.ply              (debug)
     bool dump_slat = false;     // dump /tmp/hr_slat.bin           (debug)
     bool dump_bg = false;       // also write the bg-removal cutout as <out>_cutout.png
+    bool dump_tex = false;      // also write <out>_base.png / _normal.png (or TRELLIS_DUMP_TEX=1)
     std::string dump_post;      // write the raw decoded mesh + sparse PBR volume to this
                                 // path and exit (skips remesh/decimate/UV/bake/GLB) --
                                 // machine-readable output for external post-processing
@@ -112,6 +113,9 @@ struct TrellisParams {
                                 //   trades output quality for turnaround and is meant for
                                 //   backend bring-up: a CPU and an NPU run at the same low
                                 //   step count are still directly comparable to each other.
+    int  ss_steps    = 0;       // sparse-structure flow steps override (0 = --steps / 12)
+    int  shape_steps = 0;       // shape SLAT flow steps override       (0 = --steps / 12)
+    int  tex_steps   = 0;       // texture SLAT flow steps override     (0 = --steps / 12)
     int  sched = -1;            // multi-backend scheduler: -1 auto (on unless the primary
                                 // backend is the CPU), 0 off, 1 on. Required for partial
                                 // op-coverage accelerators like the Hexagon NPU.
@@ -178,6 +182,11 @@ bool parse_mv_stages(const std::string& value, unsigned& out, std::string& error
 bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::string& error);
 // BlendParams from the run's --blend-temp / --front-axis / --yaw-offset.
 bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& error);
+
+// Resolve per-stage sampler steps: stage override -> global --steps -> default (12).
+inline int stage_steps(int override_steps, int global_steps, int def = 12) {
+    return override_steps > 0 ? override_steps : (global_steps > 0 ? global_steps : def);
+}
 
 // ---- QEM face target (--faces / server field "faces") ----
 // The default postprocess quadric-simplifies the remeshed surface to a face budget before

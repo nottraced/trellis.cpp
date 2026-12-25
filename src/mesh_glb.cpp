@@ -2,10 +2,12 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cfloat>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 #include <algorithm>
 #include <array>
@@ -323,6 +325,39 @@ std::vector<float> welded_normals_gltf(const float* pos, int64_t V,
     return nrm;
 }
 
+#ifdef TRELLIS_HAVE_WEBP
+static bool encode_webp_rgba(const unsigned char* rgba, int T, float quality, int method,
+                             std::vector<uint8_t>& out) {
+    WebPConfig cfg;
+    if (!WebPConfigPreset(&cfg, WEBP_PRESET_DEFAULT, quality)) return false;
+    cfg.method = method;
+    cfg.thread_level = 0;   // base & mr already encode concurrently on two threads
+    if (!WebPValidateConfig(&cfg)) return false;
+    WebPPicture pic;
+    if (!WebPPictureInit(&pic)) return false;
+    pic.use_argb = 1;
+    pic.width = T;
+    pic.height = T;
+    if (!WebPPictureImportRGBA(&pic, rgba, T * 4)) {
+        WebPPictureFree(&pic);
+        return false;
+    }
+    WebPMemoryWriter writer;
+    WebPMemoryWriterInit(&writer);
+    pic.writer = WebPMemoryWrite;
+    pic.custom_ptr = &writer;
+    const int ok = WebPEncode(&cfg, &pic);
+    if (ok && writer.mem && writer.size > 0) {
+        out.assign(writer.mem, writer.mem + writer.size);
+    } else {
+        out.clear();
+    }
+    WebPMemoryWriterClear(&writer);
+    WebPPictureFree(&pic);
+    return ok && !out.empty();
+}
+#endif
+
 bool write_glb_textured(const char* path, const float* verts, int64_t V, const float* uv,
                         const int32_t* faces, int64_t F,
                         const unsigned char* base_rgba, const unsigned char* mr_rgba, int T,
@@ -342,15 +377,27 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
     bool webp = false;
 #ifdef TRELLIS_HAVE_WEBP
     if (use_webp) {
-        uint8_t* ob = nullptr; uint8_t* om = nullptr;
-        const size_t nb = WebPEncodeRGBA(base_rgba, T, T, T*4, 80.f, &ob);
-        const size_t nm = WebPEncodeRGBA(mr_rgba, T, T, T*4, 80.f, &om);
-        if (nb && nm) {
-            pngB.assign(ob, ob + nb);
-            pngM.assign(om, om + nm);
+        static const int webp_method = []() {
+            int m = 2;
+            if (const char* e = std::getenv("TRELLIS_WEBP_METHOD")) {
+                char* end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && *end == '\0') m = (int)std::max(0L, std::min(6L, v));
+            }
+            return m;
+        }();
+        bool ok_b = false, ok_m = false;
+        std::thread tm([&]() {
+            ok_m = encode_webp_rgba(mr_rgba, T, 80.f, webp_method, pngM);
+        });
+        ok_b = encode_webp_rgba(base_rgba, T, 80.f, webp_method, pngB);
+        tm.join();
+        if (ok_b && ok_m) {
             webp = true;
+        } else {
+            pngB.clear();
+            pngM.clear();
         }
-        WebPFree(ob); WebPFree(om);
     }
 #endif
     if (!webp) {
