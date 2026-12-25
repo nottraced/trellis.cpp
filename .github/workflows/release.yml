@@ -13,6 +13,14 @@ on:
         description: "Build and smoke-test optional Windows retopology without uploading assets"
         type: boolean
         default: false
+      build_rocm_gfx1031:
+        description: "Build optional Windows ROCm/HIP (gfx1031, RX 6700 XT) artifact"
+        type: boolean
+        default: false
+      bundle_rocm_runtime:
+        description: "Bundle ROCm runtime DLLs + gfx1031 rocblas/kpack into the rocm-gfx1031 zip"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -58,6 +66,121 @@ jobs:
             throw 'Retopology driver did not launch the topology auditor'
           }
           $global:LASTEXITCODE = 0
+
+  build-rocm-gfx1031:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_rocm_gfx1031 == true
+    name: windows · rocm-gfx1031
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: MSVC dev shell (Windows)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-rocm-gfx1031
+
+      - name: ROCm TheRock (Windows, gfx103X / ROCm 7.x)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Verified live index containing gfx1031 (RX 6700 XT) on ROCm 7.x ABI (amdhip64_7.dll).
+          # Prefer latest 7.x (e.g. therock-dist-windows-gfx103X-all-7.15.0a20260728.tar.gz, ~2.1 GiB)
+          # instead of bleeding-edge 10.x.
+          base="https://rocm.nightlies.amd.com/tarball-multi-arch"
+          prefix="therock-dist-windows-gfx103X-all-7."
+          files=$(curl -fsSL "$base/" | tr '\n' ' ' | grep -oP 'const files = \K\[.*?\](?=\s*;)')
+          latest=$(echo "$files" | jq -r --arg p "$prefix" \
+            '[.[]|select(.name|startswith($p))|select(.name|test("[0-9]{8}\\.tar\\.gz$"))]|sort_by(.name|capture("(?<d>[0-9]{8})\\.tar\\.gz$").d)|last|.name // empty')
+          if [ -z "$latest" ]; then
+            echo "ERROR: no ROCm 7.x gfx103X tarball found at $base"
+            exit 1
+          fi
+          echo "TheRock tarball: $base/$latest"
+          mkdir -p rocm
+          curl -fsSL "$base/$latest" | tar -xzf - -C rocm --strip-components=1
+          HIP=$(cygpath -m "$PWD/rocm")
+          {
+            echo "ROCM_PATH=$HIP"
+            echo "HIP_PATH=$HIP"
+            echo "HIP_PLATFORM=amd"
+            echo "ROCM_CC=$HIP/lib/llvm/bin/clang.exe"
+            echo "ROCM_CXX=$HIP/lib/llvm/bin/clang++.exe"
+          } >> "$GITHUB_ENV"
+          echo "$(cygpath -w "$PWD/rocm/bin")" >> "$GITHUB_PATH"
+          echo "$(cygpath -w "$PWD/rocm/lib/llvm/bin")" >> "$GITHUB_PATH"
+          test -x "$PWD/rocm/lib/llvm/bin/clang++.exe"
+          ls -la "$PWD/rocm/bin" | head -n 40
+          ls -la "$PWD/rocm/include/hipcub" | head -n 10 || true
+
+      - name: Configure & build (ROCm/HIP gfx1031)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Note: deliberately does NOT apply patches/ggml-rdna2-fa.patch (Vulkan-only).
+          # Build strictly gfx1031 to match RX 6700 XT, keep build fast, and avoid missing-arch libs.
+          cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_HIP=ON -DGGML_HIP_GRAPHS=OFF -DGGML_OPENMP=OFF \
+            -DGPU_TARGETS=gfx1031 -DAMDGPU_TARGETS=gfx1031 -DCMAKE_HIP_ARCHITECTURES=gfx1031 \
+            -DROCM_PATH="$HIP_PATH" -DCMAKE_PREFIX_PATH="$HIP_PATH" \
+            -DCMAKE_C_COMPILER="$ROCM_CC" -DCMAKE_CXX_COMPILER="$ROCM_CXX" \
+            -DCMAKE_HIP_COMPILER="$ROCM_CXX"
+          cmake --build build-rocm --target trellis-server trellis-cli post-replay -j
+
+      - name: Package (rocm-gfx1031)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-rocm
+          BIN_DIR=build-rocm
+          if [ -d build-rocm/bin ]; then BIN_DIR=build-rocm/bin; fi
+          cp "$BIN_DIR/trellis-server.exe" dist-rocm/
+          cp "$BIN_DIR/trellis-cli.exe" dist-rocm/
+          if [ -f "$BIN_DIR/post-replay.exe" ]; then cp "$BIN_DIR/post-replay.exe" dist-rocm/; fi
+          cp "$BIN_DIR"/*.dll dist-rocm/ 2>/dev/null || true
+          if [ "${{ inputs.bundle_rocm_runtime }}" = "true" ]; then
+            echo "Bundling ROCm runtime DLLs + gfx1031 rocblas/kpack..."
+            for pat in 'amdhip64*.dll' 'hipblas*.dll' 'libhipblaslt*.dll' 'libtensilelite-host*.dll' 'amd_comgr*.dll' 'rocblas*.dll'; do
+              find rocm/bin -maxdepth 1 -iname "$pat" -exec cp {} dist-rocm/ \; 2>/dev/null || true
+            done
+            if [ -d rocm/bin/rocblas/library ]; then
+              mkdir -p dist-rocm/rocblas/library
+              find rocm/bin/rocblas/library -maxdepth 1 -type f \( -iname '*gfx1031*' -o -iname '*TensileLibrary.dat' -o -iname '*TensileManifest*' \) -exec cp {} dist-rocm/rocblas/library/ \;
+            fi
+            if [ -d rocm/bin/.kpack ]; then
+              mkdir -p dist-rocm/.kpack
+              find rocm/bin/.kpack -maxdepth 1 -type f -iname '*gfx1031*' -exec cp {} dist-rocm/.kpack/ \;
+            fi
+          fi
+          test -f dist-rocm/trellis-cli.exe
+          test -f dist-rocm/ggml-hip.dll
+          ls -lh dist-rocm/
+          ASSET="trellis-rocm-gfx1031-windows-x64.zip"
+          (cd dist-rocm && 7z a -y "../$ASSET" ./* >/dev/null)
+          ls -lh "$ASSET"
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+
+      - name: Upload Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trellis-rocm-gfx1031-windows-x64
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+      - name: Upload to release
+        if: inputs.release_tag != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release upload "${{ inputs.release_tag }}" "$ASSET" --clobber --repo "${{ github.repository }}"
 
   build:
     if: github.event_name != 'workflow_dispatch' || inputs.verify_windows_retopo != true
