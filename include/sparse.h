@@ -39,7 +39,8 @@ struct C2SResult { std::vector<float> feats; std::vector<std::array<int,3>> coor
 C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                      const std::vector<float>& feats_in, int Cin,
                      const std::vector<std::array<int,3>>& coords, int Cout,
-                     const std::vector<uint8_t>* ext_subdiv = nullptr);
+                     const std::vector<uint8_t>* ext_subdiv = nullptr,
+                     const std::vector<int32_t>* ext_nbr = nullptr);
 
 // SparseResBlockS2C3d down-block (spatial->channel /2), the encoder's mirror of sparse_c2s:
 //   h = conv1(SiLU(LN_affine(x, 1e-6)))     Cin -> Cout/8 at the fine resolution

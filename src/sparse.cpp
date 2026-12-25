@@ -1,4 +1,5 @@
 #include "sparse.h"
+#include "flat_u64_map.h"
 #include "trellis_model.h"
 #include "trellis_debug.h"
 #include "trellis_sched.h"
@@ -10,12 +11,71 @@
 #include <functional>
 #include <cmath>
 #include <cstdlib>
+#include <thread>
 #include <unordered_map>
 #include <stdexcept>
 
 namespace trellis {
 using T = ggml_tensor;
 void mem_probe(const char* tag);   // shape_decoder.cpp
+
+namespace {
+// Compact open-addressing int32_t -> int32_t map (8 B/slot, empty sentinel -1).
+// Eliminates per-node heap allocs in C2S/ConvNeXt compact_neighbors().
+class FlatI32Map {
+public:
+    struct Entry { int32_t key = -1, val = -1; };
+    static inline uint32_t hash32(uint32_t x) {
+        x ^= x >> 16; x *= 0x7feb352du;
+        x ^= x >> 15; x *= 0x846ca68bu;
+        x ^= x >> 16;
+        return x;
+    }
+    void reserve(size_t expected) {
+        size_t need = 16;
+        const size_t min_cap = expected + expected / 2 + expected / 3 + 16;
+        while (need < min_cap) need <<= 1;
+        if (need > table_.size()) rehash(need);
+    }
+    inline int32_t find(int32_t key) const {
+        if (table_.empty()) return -1;
+        const size_t mask = table_.size() - 1;
+        size_t i = hash32((uint32_t)key) & mask;
+        while (true) {
+            const Entry& e = table_[i];
+            if (e.key == key) return e.val;
+            if (e.key == -1) return -1;
+            i = (i + 1) & mask;
+        }
+    }
+    inline bool insert(int32_t key, int32_t val) {
+        if (table_.empty() || (size_ + 1) * 10 >= table_.size() * 6)
+            rehash(table_.empty() ? 16 : table_.size() * 2);
+        const size_t mask = table_.size() - 1;
+        size_t i = hash32((uint32_t)key) & mask;
+        while (true) {
+            Entry& e = table_[i];
+            if (e.key == -1) { e.key = key; e.val = val; ++size_; return true; }
+            if (e.key == key) return false;
+            i = (i + 1) & mask;
+        }
+    }
+private:
+    void rehash(size_t new_cap) {
+        std::vector<Entry> nt(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const Entry& e : table_) {
+            if (e.key == -1) continue;
+            size_t i = hash32((uint32_t)e.key) & mask;
+            while (nt[i].key != -1) i = (i + 1) & mask;
+            nt[i] = e;
+        }
+        table_.swap(nt);
+    }
+    std::vector<Entry> table_;
+    size_t size_ = 0;
+};
+} // namespace
 
 bool g_sparse_cast_f32 = false;   // cast f16 conv weights to f32 (precision check)
 static T* w32(ggml_context* c, T* w) {
@@ -24,20 +84,42 @@ static T* w32(ggml_context* c, T* w) {
 
 std::vector<int32_t> build_neighbor_table(const std::vector<std::array<int,3>>& coords) {
     const int N = (int)coords.size();
-    std::unordered_map<uint64_t, int> cmap;
-    cmap.reserve(N * 2);
-    auto key = [](int x, int y, int z) { return ((uint64_t)(uint32_t)x << 40) | ((uint64_t)(uint32_t)y << 20) | (uint32_t)z; };
-    for (int i = 0; i < N; ++i) cmap[key(coords[i][0], coords[i][1], coords[i][2])] = i;
+    detail::FlatU64Map cmap((size_t)N);
+    // 21-bit masked coords: safe for negative neighbor probes (no bleed) and top bit stays 0
+    // so the packed key can never equal FlatU64Map::kEmpty (UINT64_MAX).
+    auto key = [](int x, int y, int z) -> uint64_t {
+        return ((uint64_t)(uint32_t)(x & 0x1FFFFF) << 42) |
+               ((uint64_t)(uint32_t)(y & 0x1FFFFF) << 21) |
+               (uint64_t)(uint32_t)(z & 0x1FFFFF);
+    };
+    for (int i = 0; i < N; ++i) cmap.emplace(key(coords[i][0], coords[i][1], coords[i][2]), i);
     std::vector<int32_t> nbr((size_t)27 * N, N);   // tap-major; default = sentinel zero row (N)
-    for (int i = 0; i < N; ++i) {
-        int x = coords[i][0], y = coords[i][1], z = coords[i][2];
-        for (int kd = 0; kd < 3; ++kd)
-          for (int kh = 0; kh < 3; ++kh)
-            for (int kw = 0; kw < 3; ++kw) {
-                int t = kd*9 + kh*3 + kw;
-                auto it = cmap.find(key(x+kd-1, y+kh-1, z+kw-1));
-                nbr[(size_t)t * N + i] = (it == cmap.end()) ? N : it->second;
-            }
+    const int hw = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+    const int nt = (N < 8192) ? 1 : std::min(hw, N);
+    auto fill_range = [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
+            const int x = coords[i][0], y = coords[i][1], z = coords[i][2];
+            for (int kd = 0; kd < 3; ++kd)
+                for (int kh = 0; kh < 3; ++kh)
+                    for (int kw = 0; kw < 3; ++kw) {
+                        const int t = kd*9 + kh*3 + kw;
+                        const int32_t idx = cmap.find(key(x+kd-1, y+kh-1, z+kw-1));
+                        nbr[(size_t)t * N + i] = (idx < 0) ? N : idx;
+                    }
+        }
+    };
+    if (nt == 1) {
+        fill_range(0, N);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t)nt);
+        const int chunk = (N + nt - 1) / nt;
+        for (int t = 0; t < nt; ++t) {
+            const int i0 = t * chunk, i1 = std::min(N, i0 + chunk);
+            if (i0 >= i1) break;
+            pool.emplace_back(fill_range, i0, i1);
+        }
+        for (auto& th : pool) th.join();
     }
     return nbr;
 }
@@ -195,7 +277,7 @@ std::vector<float> sparse_convnext_streamed(const Model& m, const std::string& p
                                 int64_t r0, int nr, int sentinel) {
         CompactNeighbors out;
         out.table.resize((size_t)27 * nr);
-        std::unordered_map<int32_t, int32_t> remap;
+        FlatI32Map remap;
         remap.reserve((size_t)nr * 2 + 1);
         for (int t = 0; t < 27; ++t) {
             for (int j = 0; j < nr; ++j) {
@@ -204,15 +286,13 @@ std::vector<float> sparse_convnext_streamed(const Model& m, const std::string& p
                     out.table[(size_t)t * nr + j] = -1;
                     continue;
                 }
-                auto it = remap.find(g);
-                if (it == remap.end()) {
-                    const int32_t li = (int32_t)out.globals.size();
+                int32_t li = remap.find(g);
+                if (li < 0) {
+                    li = (int32_t)out.globals.size();
                     out.globals.push_back(g);
-                    remap.emplace(g, li);
-                    out.table[(size_t)t * nr + j] = li;
-                } else {
-                    out.table[(size_t)t * nr + j] = it->second;
+                    remap.insert(g, li);
                 }
+                out.table[(size_t)t * nr + j] = li;
             }
         }
         const int32_t local_sentinel = (int32_t)out.globals.size();
@@ -301,18 +381,19 @@ struct CompactNbr {
 CompactNbr compact_nbr(const std::vector<int32_t>& full, int full_n, int64_t r0, int nr, int sentinel) {
     CompactNbr out;
     out.table.resize((size_t)27 * nr);
-    std::unordered_map<int32_t, int32_t> remap;
+    FlatI32Map remap;
     remap.reserve((size_t)nr * 2 + 1);
     for (int t = 0; t < 27; ++t)
         for (int j = 0; j < nr; ++j) {
             const int32_t g = full[(size_t)t * full_n + (size_t)r0 + j];
             if (g == sentinel) { out.table[(size_t)t * nr + j] = -1; continue; }
-            auto it = remap.find(g);
-            if (it == remap.end()) {
-                const int32_t li = (int32_t)out.globals.size();
-                out.globals.push_back(g); remap.emplace(g, li);
-                out.table[(size_t)t * nr + j] = li;
-            } else out.table[(size_t)t * nr + j] = it->second;
+            int32_t li = remap.find(g);
+            if (li < 0) {
+                li = (int32_t)out.globals.size();
+                out.globals.push_back(g);
+                remap.insert(g, li);
+            }
+            out.table[(size_t)t * nr + j] = li;
         }
     const int32_t ls = (int32_t)out.globals.size();
     for (int32_t& x : out.table) if (x < 0) x = ls;
@@ -479,14 +560,17 @@ S2CResult sparse_s2c(const Model& m, const std::string& prefix,
 C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                      const std::vector<float>& feats_in, int Cin,
                      const std::vector<std::array<int,3>>& coords, int Cout,
-                     const std::vector<uint8_t>* ext_subdiv) {
+                     const std::vector<uint8_t>* ext_subdiv,
+                     const std::vector<int32_t>* ext_nbr) {
     const int N = (int)coords.size();
     if (N == 0) throw std::runtime_error("c2s: empty input coordinate set in " + prefix);
     if (Cin <= 0 || Cout <= 0 || feats_in.size() != (size_t)Cin * N)
         throw std::runtime_error("c2s: invalid input feature shape in " + prefix);
     if (ext_subdiv && ext_subdiv->size() != (size_t)8 * N)
         throw std::runtime_error("c2s: invalid external subdivision mask in " + prefix);
-    std::vector<int32_t> nbr = build_neighbor_table(coords);
+    std::vector<int32_t> nbr_owned;
+    if (!ext_nbr) nbr_owned = build_neighbor_table(coords);
+    const std::vector<int32_t>& nbr = ext_nbr ? *ext_nbr : nbr_owned;
 
     // ---- graph 1: subdiv [8,N] only. to_subdiv reads the RAW feats (the reference takes it
     // before norm1), so it does not depend on conv1 -- which lets the whole conv1 ->
@@ -608,7 +692,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         // neighbours are global indices. Compact the referenced columns for this output chunk
         // and remap the neighbour table to that compact table. With a 65k output chunk this
         // stays small even when the full post-subdivision stage has 10M+ voxels.
-        std::unordered_map<int32_t, int32_t> remap;
+        FlatI32Map remap;
         remap.reserve((size_t)nr * 2 + 1);
         for (int t = 0; t < 27; ++t) {
             for (int j = 0; j < nr; ++j) {
@@ -617,15 +701,13 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                     out.table[(size_t)t * nr + j] = -1;
                     continue;
                 }
-                auto it = remap.find(g);
-                if (it == remap.end()) {
-                    const int32_t li = (int32_t)out.globals.size();
+                int32_t li = remap.find(g);
+                if (li < 0) {
+                    li = (int32_t)out.globals.size();
                     out.globals.push_back(g);
-                    remap.emplace(g, li);
-                    out.table[(size_t)t * nr + j] = li;
-                } else {
-                    out.table[(size_t)t * nr + j] = it->second;
+                    remap.insert(g, li);
                 }
+                out.table[(size_t)t * nr + j] = li;
             }
         }
         const int32_t local_sentinel = (int32_t)out.globals.size();

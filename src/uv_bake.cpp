@@ -1209,6 +1209,12 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     printf("  uv_bake: %zu merge clusters\n", clusters.size());
     fflush(stdout);
 
+    auto uv_now = []() -> double {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    double dt_uv_prep = 0, dt_uv_chart = 0, dt_uv_pack = 0, dt_uv_reindex = 0;
+    double dt_uv_raster = 0, dt_uv_normal = 0, dt_uv_inpaint = 0;
+    double tuv_s = uv_now();
     // Reference add_mesh passes positions only — no normals, no custom epsilon
     // (cumesh.py:453-458).
     xatlas::Atlas* atlas = xatlas::Create();
@@ -1225,6 +1231,8 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
             return out;
         }
     }
+    dt_uv_prep = uv_now() - tuv_s;
+    tuv_s = uv_now();
     xatlas::ChartOptions co;            // defaults
     // Hard wall-clock timeout in a worker thread: chart computation can wedge
     // without ever invoking its progress callback, so cooperative cancellation
@@ -1246,6 +1254,8 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     }
     worker.join();
     delete done;
+    dt_uv_chart = uv_now() - tuv_s;
+    tuv_s = uv_now();
 
     // Reference packing (spec 27 §6.3): stock PackOptions — padding 0,
     // resolution 0 (xatlas grows a single ~1024² atlas at its own density
@@ -1258,6 +1268,8 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     xatlas::PackOptions po;
     po.padding = 2;
     xatlas::PackCharts(atlas, po);
+    dt_uv_pack = uv_now() - tuv_s;
+    tuv_s = uv_now();
     if (atlas->meshCount == 0 || atlas->width == 0) { xatlas::Destroy(atlas); return out; }
 
     const int W = (int)atlas->width, H = (int)atlas->height;
@@ -1434,7 +1446,9 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     }
     const int FoAll = (int)out.faces.size() / 3;
 
-    // --- rasterize into the atlas ---
+    // --- rasterize into the atlas (row-band parallel: disjoint Y bands, bit-exact) ---
+    dt_uv_reindex = uv_now() - tuv_s;
+    tuv_s = uv_now();
     out.T = T;
     out.base.assign((size_t)T * T * 4, 0);
     out.mr.assign((size_t)T * T * 4, 0);
@@ -1443,58 +1457,109 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     if (nsrc && nsrc->ok()) owner.assign((size_t)T * T, -1);
     auto u8 = [](float v){ v = v*255.f; return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
     long long n_sample_ok = 0, n_sample_miss = 0;
-    for (int f = 0; f < FoAll; ++f) {
-        int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
-        const float* va = &out.verts[3*idx[0]];
-        const float* vb = &out.verts[3*idx[1]];
-        const float* vc = &out.verts[3*idx[2]];
-        const float e1[3] = { vb[0]-va[0], vb[1]-va[1], vb[2]-va[2] };
-        const float e2[3] = { vc[0]-va[0], vc[1]-va[1], vc[2]-va[2] };
-        float fn[3] = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
-        const float fnl = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
-        const float* fn_ptr = nullptr;
-        if (fnl > 1e-20f) { fn[0] /= fnl; fn[1] /= fnl; fn[2] /= fnl; fn_ptr = fn; }
-        float px[3], py[3];
-        for (int j = 0; j < 3; ++j) { px[j] = out.uv[2*idx[j]] * T; py[j] = out.uv[2*idx[j]+1] * T; }
-        int x0 = (int)std::floor(std::min({px[0],px[1],px[2]})), x1 = (int)std::ceil(std::max({px[0],px[1],px[2]}));
-        int y0 = (int)std::floor(std::min({py[0],py[1],py[2]})), y1 = (int)std::ceil(std::max({py[0],py[1],py[2]}));
-        x0 = std::max(0,x0); y0 = std::max(0,y0); x1 = std::min(T-1,x1); y1 = std::min(T-1,y1);
-        float d = (py[1]-py[2])*(px[0]-px[2]) + (px[2]-px[1])*(py[0]-py[2]);
-        if (std::fabs(d) < 1e-9f) continue;
-        for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
-            float fx = x + 0.5f, fy = y + 0.5f;
-            float w0 = ((py[1]-py[2])*(fx-px[2]) + (px[2]-px[1])*(fy-py[2]))/d;
-            float w1 = ((py[2]-py[0])*(fx-px[2]) + (px[0]-px[2])*(fy-py[2]))/d;
-            float w2 = 1 - w0 - w1;
-            if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
-            size_t t = (size_t)y * T + x;
-            float s[6];
-            bool have = false;
-            if (vs) {
-                float p[3];
-                for (int a = 0; a < 3; ++a)
-                    p[a] = w0*va[a] + w1*vb[a] + w2*vc[a];
-                have = vs->sample(p, s, fn_ptr);
-            } else if (!pbr6.empty()) {
-                for (int k = 0; k < 6; ++k)
-                    s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
-                have = true;
+    {
+        const int nthreads = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+        const int target_bands = std::max(1, nthreads * 4);
+        const int band_h = std::max(16, (T + target_bands - 1) / target_bands);
+        const int n_bands = (T + band_h - 1) / band_h;
+        std::vector<std::vector<int32_t>> band_faces((size_t)n_bands);
+        for (int f = 0; f < FoAll; ++f) {
+            const int i0 = out.faces[3*f], i1 = out.faces[3*f+1], i2 = out.faces[3*f+2];
+            const float py0 = out.uv[2*i0+1] * T, py1 = out.uv[2*i1+1] * T, py2 = out.uv[2*i2+1] * T;
+            const int y0 = std::max(0, (int)std::floor(std::min({py0, py1, py2})));
+            const int y1 = std::min(T - 1, (int)std::ceil(std::max({py0, py1, py2})));
+            if (y0 > y1) continue;
+            const int b0 = y0 / band_h, b1 = y1 / band_h;
+            for (int b = b0; b <= b1; ++b) band_faces[(size_t)b].push_back(f);
+        }
+        std::vector<long long> ok_b((size_t)n_bands, 0), miss_b((size_t)n_bands, 0);
+        std::atomic<int> next_band{0};
+        auto raster_worker = [&]() {
+            while (true) {
+                const int b = next_band.fetch_add(1, std::memory_order_relaxed);
+                if (b >= n_bands) break;
+                const int by0 = b * band_h;
+                const int by1 = std::min(T, by0 + band_h);
+                long long lok = 0, lmiss = 0;
+                for (int32_t f : band_faces[(size_t)b]) {
+                    const int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
+                    const float* va = &out.verts[3*idx[0]];
+                    const float* vb = &out.verts[3*idx[1]];
+                    const float* vc = &out.verts[3*idx[2]];
+                    const float e1[3] = { vb[0]-va[0], vb[1]-va[1], vb[2]-va[2] };
+                    const float e2[3] = { vc[0]-va[0], vc[1]-va[1], vc[2]-va[2] };
+                    float fn[3] = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+                    const float fnl = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
+                    const float* fn_ptr = nullptr;
+                    if (fnl > 1e-20f) { fn[0] /= fnl; fn[1] /= fnl; fn[2] /= fnl; fn_ptr = fn; }
+                    float px[3], py[3];
+                    for (int j = 0; j < 3; ++j) { px[j] = out.uv[2*idx[j]] * T; py[j] = out.uv[2*idx[j]+1] * T; }
+                    int x0 = (int)std::floor(std::min({px[0],px[1],px[2]})), x1 = (int)std::ceil(std::max({px[0],px[1],px[2]}));
+                    int y0 = (int)std::floor(std::min({py[0],py[1],py[2]})), y1 = (int)std::ceil(std::max({py[0],py[1],py[2]}));
+                    x0 = std::max(0, x0); y0 = std::max(by0, y0); x1 = std::min(T-1, x1); y1 = std::min(by1-1, y1);
+                    if (x0 > x1 || y0 > y1) continue;
+                    const float d = (py[1]-py[2])*(px[0]-px[2]) + (px[2]-px[1])*(py[0]-py[2]);
+                    if (std::fabs(d) < 1e-9f) continue;
+                    for (int y = y0; y <= y1; ++y) for (int x = x0; x <= x1; ++x) {
+                        const float fx = x + 0.5f, fy = y + 0.5f;
+                        const float w0 = ((py[1]-py[2])*(fx-px[2]) + (px[2]-px[1])*(fy-py[2]))/d;
+                        const float w1 = ((py[2]-py[0])*(fx-px[2]) + (px[0]-px[2])*(fy-py[2]))/d;
+                        const float w2 = 1 - w0 - w1;
+                        if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
+                        const size_t t = (size_t)y * T + x;
+                        float s[6];
+                        bool have = false;
+                        if (vs) {
+                            float p[3];
+                            for (int a = 0; a < 3; ++a)
+                                p[a] = w0*va[a] + w1*vb[a] + w2*vc[a];
+                            have = vs->sample(p, s, fn_ptr);
+                        } else if (!pbr6.empty()) {
+                            for (int k = 0; k < 6; ++k)
+                                s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
+                            have = true;
+                        }
+                        if (have) {
+                            out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
+                            out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
+                            mask[t] = 1;
+                            if (!owner.empty()) owner[t] = f;
+                            ++lok;
+                        } else {
+                            ++lmiss;
+                        }
+                    }
+                }
+                ok_b[(size_t)b] = lok;
+                miss_b[(size_t)b] = lmiss;
             }
-            if (have) {
-                out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
-                out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
-                mask[t] = 1;
-                if (!owner.empty()) owner[t] = f;
-                ++n_sample_ok;
-            } else {
-                ++n_sample_miss;
-            }
+        };
+        const int nt = (nthreads > 1 && FoAll >= 256) ? std::min(nthreads, n_bands) : 1;
+        if (nt == 1) {
+            raster_worker();
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t)nt);
+            for (int t = 0; t < nt; ++t) pool.emplace_back(raster_worker);
+            for (auto& th : pool) th.join();
+        }
+        for (int b = 0; b < n_bands; ++b) {
+            n_sample_ok += ok_b[(size_t)b];
+            n_sample_miss += miss_b[(size_t)b];
         }
     }
     xatlas::Destroy(atlas);
+    dt_uv_raster = uv_now() - tuv_s;
+    tuv_s = uv_now();
 
     if (!owner.empty()) bake_normals(out, owner, *nsrc);
+    dt_uv_normal = uv_now() - tuv_s;
+    tuv_s = uv_now();
     telea_inpaint(out.base, out.mr, mask, T, 3, 1);
+    dt_uv_inpaint = uv_now() - tuv_s;
+    printf("  [uv-time] prep=%.2fs chart=%.2fs pack=%.2fs reindex=%.2fs raster=%.2fs normal=%.2fs inpaint=%.2fs total=%.2fs\n",
+           dt_uv_prep, dt_uv_chart, dt_uv_pack, dt_uv_reindex, dt_uv_raster, dt_uv_normal, dt_uv_inpaint,
+           dt_uv_prep + dt_uv_chart + dt_uv_pack + dt_uv_reindex + dt_uv_raster + dt_uv_normal + dt_uv_inpaint);
     printf("  uv_bake: atlas %dx%d (xatlas %dx%d, pad=%u), Vo=%zu Fo=%d (samples ok=%lld miss=%lld)\n",
            T, T, W, H, po.padding, out.verts.size()/3, FoAll, n_sample_ok, n_sample_miss);
     fflush(stdout);

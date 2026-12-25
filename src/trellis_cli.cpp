@@ -1155,6 +1155,9 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     }
 
     // ---- [1/6] background removal, per view ----
+    double st_t = now();
+    double dt_bg = 0, dt_dino = 0, dt_ss = 0, dt_shape = 0, dt_shape_lr = 0, dt_shape_up = 0, dt_shape_hr = 0;
+    double dt_decode = 0, dt_tex_guide = 0, dt_tex = 0;
     // BiRefNet is loaded once (lazily, on the first view that wants it) and reused. On a
     // BirefnetAllocError it is reloaded on the CPU backend (same matte, slower) and, in auto
     // mode, the threshold matte is the last resort. Model has no destructor: every exit path
@@ -1232,6 +1235,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         }
     }
     bm.free(); bm_loaded = false;
+    dt_bg = now() - st_t; st_t = now();
 
     // --dump-bg: write the bg-removal cutout next to the output; --bg-only: stop here.
     // View 0 keeps the historical <out>_cutout.png; view i > 0 writes <out>_cutout_v<i>.png.
@@ -1260,6 +1264,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     }
 
     printf("[2/6] DINOv3 conditioning%s\n", V > 1 ? (" (" + std::to_string(V) + " views)").c_str() : "");
+    st_t = now();
     // full token stream per view: 5 global + (S/16)^2 patches. The normalized pixel tensors are
     // per view and dropped as soon as that view is encoded.
     { trellis::Model m = trellis::Model::load(M + "/dinov3.gguf", gpu);
@@ -1292,6 +1297,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     printf("      cond tokens=%d%s\n", Lc, cascade ? (" / 1024-cond tokens=" + std::to_string(Lc1024)).c_str() : "");
     slat_stats("cond_512 (DINOv3@512)", cond);
     if (cascade) slat_stats("cond_1024 (DINOv3@1024)", cond1024);
+    dt_dino = now() - st_t; st_t = now();
     // Per-stage condition sets: view 0 is `cond` above; views 1.. are their full DINOv3 streams
     // (multi-view is TRELLIS.2 only, where the cross-attention context IS the whole stream).
     CondSet cs512{ { cond.data() }, neg.data(), Lc }, cs1024{ { cond1024.data() }, neg1024.data(), Lc1024 };
@@ -1355,6 +1361,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     // Refine: the fine coords @R come from the input mesh; no sparse-structure or LR stage runs.
     vector<std::array<int,3>> refine_fine;
     const int refine_R = cascade ? cfg.hr_res : 512;
+    st_t = now();
     if (refine) {
         printf("[3/6] voxelize the input mesh @res%d (sparse-structure flow skipped)\n", refine_R);
         const double tv = now();
@@ -1426,6 +1433,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     printf("      active voxels @res32 = %d\n", (int)coords.size());
     if (coords.empty()) { fprintf(stderr, "no voxels produced\n"); return 1; }
     }   // !refine
+    dt_ss = now() - st_t; st_t = now();
 
     bool do_tex = cfg.texture;
     // Pixal3D publishes a single (1024) texture flow, where TRELLIS.2 publishes both. The light
@@ -1507,6 +1515,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         // TRELLIS_MV_REF_LRBUG=1 (ref-* presets only) reproduces the reference cascade, which builds
         // its LR multi-view sampler with the HR flow's resolution.
         const bool lr_bug = std::getenv("TRELLIS_MV_REF_LRBUG") && blend.ref_norm() && mv_on(2);
+        const double t_slr = now();
         lr_norm = shape_flow(M + FP + "shape_flow_512.gguf", coords, cs512,
                              /*grid_res=*/32, /*S=*/512, /*naf_out=*/512,
                              lr_bug ? flow_model_resolution(M + FP + "shape_flow_1024.gguf") : 0);
@@ -1514,10 +1523,13 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         for (size_t n = 0; n < coords.size(); ++n) for (int c = 0; c < 32; ++c)
             lr_dn[(size_t)c + 32*n] = lr_norm[(size_t)c + 32*n]*SHAPE_STD[c] + SHAPE_MEAN[c];
         slat_stats("LR slat (res32, decodes OK via upsample)", lr_dn);
+        dt_shape_lr = now() - t_slr;
         // (2) decoder.upsample(LR slat, 4) -> res512 coords
+        const double t_sup = now();
         vector<std::array<int,3>> hr_coords;
         { trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
           hr_coords = trellis::shape_upsample(m, lr_dn, coords); m.free(); }
+        dt_shape_up = now() - t_sup;
         // (3) quantize res512 -> res(hr_res//16) with the reference's adaptive token-budget backoff:
         //     start at hr_target, step -128 toward the 1024 floor while the unique token count
         //     would exceed max_num_tokens. grid = hr_res//16 is integral since 128/16 = 8
@@ -1536,8 +1548,10 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             printf("      [stats] proj: DINOv3@1024 vs @512 agreement on the same points = %.3f\n",
                    trellis::pixal3d_cross_res_agreement(dino1024, 1024, dino, 512,
                                                         hr_res / 16, cam, shc));
+        const double t_shr = now();
         slat_norm = shape_flow(M + FP + "shape_flow_1024.gguf", shc, cs1024,
                                /*grid_res=*/hr_res / 16, /*S=*/1024, /*naf_out=*/512);
+        dt_shape_hr = now() - t_shr;
         RES = hr_res; cs_dec = &cs1024;
     } else {
         printf("[4/7] shape SLAT flow (512)\n");
@@ -1561,6 +1575,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     }
 
     printf("[5/7] FlexiDualGrid shape decode -> mesh @res%d\n", RES);
+    dt_shape = now() - st_t; st_t = now();
     trellis::Mesh mesh;
     trellis::ShapeOut so;
     {
@@ -1621,10 +1636,13 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             return 1;
         }
         printf("[6/7] texture SLAT flow + PBR decode%s\n", mixed ? "  (res-512 texture on res-1024 mesh)" : "");
+        dt_decode = now() - st_t; st_t = now();
 
         if (mixed) {   // decode a res-512 shape (from the LR slat) to guide the res-512 tex decode
+            const double t_tg = now();
             trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
             so_tex = trellis::shape_decode(m, lr_dn, coords, 512); m.free();
+            dt_tex_guide = now() - t_tg;
             pbr_coords = &so_tex.coords; pbr_res = so_tex.res;
             // The texture decoder needs only coords+subdivision masks from this
             // guide; its 7-channel shape features are dead weight from here on.
@@ -1721,7 +1739,22 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             else
                 colors.clear();
         }
+        dt_tex = now() - st_t;
+    } else {
+        dt_decode = now() - st_t;
     }
+    if (cascade && !refine) {
+        if (dt_tex_guide > 0.0)
+            printf("  [stage-time] bg=%.2fs dino=%.2fs ss=%.2fs shape=%.2fs (lr=%.2fs up=%.2fs hr=%.2fs) decode=%.2fs tex=%.2fs (guide=%.2fs)\n",
+                   dt_bg, dt_dino, dt_ss, dt_shape, dt_shape_lr, dt_shape_up, dt_shape_hr, dt_decode, dt_tex, dt_tex_guide);
+        else
+            printf("  [stage-time] bg=%.2fs dino=%.2fs ss=%.2fs shape=%.2fs (lr=%.2fs up=%.2fs hr=%.2fs) decode=%.2fs tex=%.2fs\n",
+                   dt_bg, dt_dino, dt_ss, dt_shape, dt_shape_lr, dt_shape_up, dt_shape_hr, dt_decode, dt_tex);
+    } else {
+        printf("  [stage-time] bg=%.2fs dino=%.2fs ss=%.2fs shape=%.2fs decode=%.2fs tex=%.2fs\n",
+               dt_bg, dt_dino, dt_ss, dt_shape, dt_decode, dt_tex);
+    }
+    fflush(stdout);
 
     return export_textured_mesh(mesh, so.res, *pbr_coords, pbr6, pbr_res,
                                 dual_pbr6.empty() ? nullptr : &so.coords,
