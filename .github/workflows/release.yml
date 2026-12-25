@@ -126,10 +126,21 @@ jobs:
           set -euo pipefail
           # Note: deliberately does NOT apply patches/ggml-rdna2-fa.patch (Vulkan-only).
           # Build strictly gfx1031 to match RX 6700 XT, keep build fast, and avoid missing-arch libs.
+          BC_DIR=$(find "$PWD/rocm" -maxdepth 5 -type d -name bitcode | head -n 1 || true)
+          echo "Detected bitcode dir: ${BC_DIR:-<none>}"
+          if [ -n "$BC_DIR" ]; then
+            BC_WIN=$(cygpath -m "$BC_DIR")
+            HIP_FLAGS="--rocm-path=$HIP_PATH --rocm-device-lib-path=$BC_WIN"
+            export HIP_DEVICE_LIB_PATH="$BC_WIN"
+          else
+            BC_WIN=""
+            HIP_FLAGS="--rocm-path=$HIP_PATH"
+          fi
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_HIP=ON -DGGML_HIP_GRAPHS=OFF -DGGML_OPENMP=OFF \
             -DGPU_TARGETS=gfx1031 -DAMDGPU_TARGETS=gfx1031 -DCMAKE_HIP_ARCHITECTURES=gfx1031 \
             -DROCM_PATH="$HIP_PATH" -DCMAKE_PREFIX_PATH="$HIP_PATH" \
+            -DCMAKE_HIP_FLAGS="$HIP_FLAGS" \
             -DCMAKE_C_COMPILER="$ROCM_CC" -DCMAKE_CXX_COMPILER="$ROCM_CXX" \
             -DCMAKE_HIP_COMPILER="$ROCM_CXX"
           cmake --build build-rocm --target trellis-server trellis-cli post-replay -j
@@ -183,7 +194,7 @@ jobs:
           gh release upload "${{ inputs.release_tag }}" "$ASSET" --clobber --repo "${{ github.repository }}"
 
   build:
-    if: github.event_name != 'workflow_dispatch' || inputs.verify_windows_retopo != true
+    if: github.event_name != 'workflow_dispatch' || (inputs.verify_windows_retopo != true && inputs.build_rocm_gfx1031 != true)
     name: ${{ matrix.os }} · ${{ matrix.release_backend || matrix.backend }}
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.experimental == true }}
