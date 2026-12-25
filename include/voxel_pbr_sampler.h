@@ -90,7 +90,9 @@ struct VoxSampler {
             b[a] = (int)std::floor(grid);
             fraction[a] = grid - b[a];
         }
-        for (int r = 1; r <= 3; ++r) {
+        // Radius 8 matches the snap search (max_d = 8/res): mixed res-1024 mesh vs res-512 PBR
+        // drifts up to ~4.8 voxels at flat walls (measured 7.5% miss at r=3, 0.0% at r=5..8).
+        for (int r = 1; r <= 8; ++r) {
             float racc[6] = {0,0,0,0,0,0}; int hits = 0;
             for (int dz = -r; dz <= r+1; ++dz) for (int dy = -r; dy <= r+1; ++dy) for (int dx = -r; dx <= r+1; ++dx) {
                 const float distance = std::max({std::abs(dx-fraction[0]),

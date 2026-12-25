@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     bool keep_components = false, shape_flips = false, shape_smooth = false;
     float shape_min_angle = 1.0f;
     float shape_max_move = 0.001f;
-    int band = 1;
+    int band = 0;
     int faces_target = 300000, atlas = 2048, decim = -1, geometry_res = 0;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -203,7 +203,8 @@ int main(int argc, char** argv) {
     } else {
         FILE* f = fopen(dump, "rb");
         if (!f) { fprintf(stderr, "cannot open %s\n", dump); return 1; }
-        if (fread(&V,4,1,f)+fread(&F,4,1,f)+fread(&Mv,4,1,f)+fread(&res,4,1,f) != 4 ||
+        if (fread(&V,4,1,f) != 1 || fread(&F,4,1,f) != 1 ||
+            fread(&Mv,4,1,f) != 1 || fread(&res,4,1,f) != 1 ||
             V <= 0 || F <= 0 || Mv < 0 || res <= 0) return 1;
         if (!geometry_res) geometry_res = res;
         verts.resize((size_t)V*3);
@@ -231,8 +232,9 @@ int main(int argc, char** argv) {
     printf("  [bvh %.1fs]\n", now()-t); t = now();
     trellis::Mesh rm;
     if (do_remesh) {
+        const int effective_band = band > 0 ? band : std::max(1, geometry_res / 512);
         rm = trellis::remesh_narrow_band_dc(verts.data(), (int64_t)verts.size()/3,
-                                            faces.data(), (int64_t)faces.size()/3, bvh, geometry_res, band);
+                                            faces.data(), (int64_t)faces.size()/3, bvh, geometry_res, effective_band);
         printf("  [remesh %.1fs]\n", now()-t); t = now();
         audit("remesh", rm.faces);
         // match the CLI: clean degenerates/unify winding, drop floater components

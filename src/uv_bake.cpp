@@ -902,11 +902,20 @@ BakedMesh uv_chart_project(const std::vector<float>& verts, int V, const std::ve
             if (mask[t] && dep < zbuf[t]) continue;
             float s6[6];
             bool have = false;
+            const float* va = &out.verts[3*idx[0]];
+            const float* vb = &out.verts[3*idx[1]];
+            const float* vc = &out.verts[3*idx[2]];
+            const float e1[3] = { vb[0]-va[0], vb[1]-va[1], vb[2]-va[2] };
+            const float e2[3] = { vc[0]-va[0], vc[1]-va[1], vc[2]-va[2] };
+            float fn[3] = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+            const float fnl = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
+            const float* fn_ptr = nullptr;
+            if (fnl > 1e-20f) { fn[0] /= fnl; fn[1] /= fnl; fn[2] /= fnl; fn_ptr = fn; }
             if (vs) {
                 float p[3];
                 for (int a = 0; a < 3; ++a)
-                    p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
-                have = vs->sample(p, s6);
+                    p[a] = w0*va[a] + w1*vb[a] + w2*vc[a];
+                have = vs->sample(p, s6, fn_ptr);
             }
             if (!have) continue;
             zbuf[t] = dep;
@@ -1247,6 +1256,7 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     // packing at the bake resolution; chart-to-chart bleed at 0 padding is
     // handled by the inpaint (as in the reference).
     xatlas::PackOptions po;
+    po.padding = 2;
     xatlas::PackCharts(atlas, po);
     if (atlas->meshCount == 0 || atlas->width == 0) { xatlas::Destroy(atlas); return out; }
 
@@ -1432,8 +1442,18 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     std::vector<int32_t> owner;
     if (nsrc && nsrc->ok()) owner.assign((size_t)T * T, -1);
     auto u8 = [](float v){ v = v*255.f; return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
+    long long n_sample_ok = 0, n_sample_miss = 0;
     for (int f = 0; f < FoAll; ++f) {
         int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
+        const float* va = &out.verts[3*idx[0]];
+        const float* vb = &out.verts[3*idx[1]];
+        const float* vc = &out.verts[3*idx[2]];
+        const float e1[3] = { vb[0]-va[0], vb[1]-va[1], vb[2]-va[2] };
+        const float e2[3] = { vc[0]-va[0], vc[1]-va[1], vc[2]-va[2] };
+        float fn[3] = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+        const float fnl = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
+        const float* fn_ptr = nullptr;
+        if (fnl > 1e-20f) { fn[0] /= fnl; fn[1] /= fnl; fn[2] /= fnl; fn_ptr = fn; }
         float px[3], py[3];
         for (int j = 0; j < 3; ++j) { px[j] = out.uv[2*idx[j]] * T; py[j] = out.uv[2*idx[j]+1] * T; }
         int x0 = (int)std::floor(std::min({px[0],px[1],px[2]})), x1 = (int)std::ceil(std::max({px[0],px[1],px[2]}));
@@ -1453,8 +1473,8 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
             if (vs) {
                 float p[3];
                 for (int a = 0; a < 3; ++a)
-                    p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
-                have = vs->sample(p, s);
+                    p[a] = w0*va[a] + w1*vb[a] + w2*vc[a];
+                have = vs->sample(p, s, fn_ptr);
             } else if (!pbr6.empty()) {
                 for (int k = 0; k < 6; ++k)
                     s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
@@ -1465,6 +1485,9 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                 out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
                 mask[t] = 1;
                 if (!owner.empty()) owner[t] = f;
+                ++n_sample_ok;
+            } else {
+                ++n_sample_miss;
             }
         }
     }
@@ -1472,7 +1495,8 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
 
     if (!owner.empty()) bake_normals(out, owner, *nsrc);
     telea_inpaint(out.base, out.mr, mask, T, 3, 1);
-    printf("  uv_bake: atlas %dx%d (xatlas %dx%d), Vo=%zu Fo=%d\n", T, T, W, H, out.verts.size()/3, FoAll);
+    printf("  uv_bake: atlas %dx%d (xatlas %dx%d, pad=%u), Vo=%zu Fo=%d (samples ok=%lld miss=%lld)\n",
+           T, T, W, H, po.padding, out.verts.size()/3, FoAll, n_sample_ok, n_sample_miss);
     fflush(stdout);
     return out;
 }
