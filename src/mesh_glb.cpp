@@ -290,19 +290,33 @@ std::vector<float> welded_normals_gltf(const float* pos, int64_t V,
                                        const int32_t* faces, int64_t F) {
     std::vector<int64_t> rep((size_t)V);
     {
-        struct KeyHash {
-            size_t operator()(const std::array<float,3>& k) const {
-                size_t h = 1469598103934665603ull;
-                const unsigned char* p = (const unsigned char*)k.data();
-                for (int i = 0; i < 12; ++i) { h ^= p[i]; h *= 1099511628211ull; }
-                return h;
-            }
+        // Flat open-addressing table over exact 3x uint32 float bits (no per-vertex heap nodes).
+        auto bit_of = [](float f) -> uint32_t { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+        auto hash_pos = [](uint32_t a, uint32_t b, uint32_t c) -> size_t {
+            uint64_t h = (uint64_t)a * 0x9e3779b185ebca87ull ^
+                         (uint64_t)b * 0xc2b2ae3d27d4eb4full ^
+                         (uint64_t)c * 0x165667b19e3779f9ull;
+            h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ull;
+            h ^= h >> 27; h *= 0x94d049bb133111ebull;
+            h ^= h >> 31;
+            return (size_t)h;
         };
-        std::unordered_map<std::array<float,3>, int64_t, KeyHash> first;
-        first.reserve((size_t)V);
-        for (int64_t i=0;i<V;++i){
-            const std::array<float,3> k{pos[3*i], pos[3*i+1], pos[3*i+2]};
-            rep[i] = first.emplace(k, i).first->second;
+        size_t cap = 16;
+        const size_t min_cap = (size_t)V + (size_t)V / 2 + 16;
+        while (cap < min_cap) cap <<= 1;
+        std::vector<int64_t> slots(cap, -1);
+        const size_t mask = cap - 1;
+        for (int64_t i = 0; i < V; ++i) {
+            const uint32_t ax = bit_of(pos[3*i]), ay = bit_of(pos[3*i+1]), az = bit_of(pos[3*i+2]);
+            size_t s = hash_pos(ax, ay, az) & mask;
+            while (true) {
+                const int64_t j = slots[s];
+                if (j < 0) { slots[s] = i; rep[i] = i; break; }
+                if (bit_of(pos[3*j]) == ax && bit_of(pos[3*j+1]) == ay && bit_of(pos[3*j+2]) == az) {
+                    rep[i] = j; break;
+                }
+                s = (s + 1) & mask;
+            }
         }
     }
     std::vector<float> nrm((size_t)V*3, 0.f);

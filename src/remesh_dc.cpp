@@ -1,3 +1,4 @@
+#include "flat_u64_map.h"
 #include "remesh_dc.h"
 #include "tri_bvh.h"
 #include <algorithm>
@@ -29,7 +30,10 @@ inline int ctz64(uint64_t v) {
 }
 
 inline uint64_t key3(int x, int y, int z) {
-    return ((uint64_t)(uint32_t)x << 42) | ((uint64_t)(uint32_t)y << 21) | (uint32_t)z;
+    // Mask to 21 bits per axis so negative probes cannot collide and bit 63 stays 0 (UINT64_MAX free).
+    return ((uint64_t)(uint32_t)(x & 0x1FFFFF) << 42) |
+           ((uint64_t)(uint32_t)(y & 0x1FFFFF) << 21) |
+           (uint64_t)(uint32_t)(z & 0x1FFFFF);
 }
 
 void parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
@@ -172,18 +176,17 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         return out;
     }
 
-    std::unordered_map<uint64_t, int> vox;
-    vox.reserve((size_t)Na * 2);
-    for (int64_t i = 0; i < Na; ++i) vox.emplace(key3(acoord[3*i], acoord[3*i+1], acoord[3*i+2]), (int)i);
+    detail::FlatU64Map vox((size_t)Na);
+    for (int64_t i = 0; i < Na; ++i) vox.emplace(key3(acoord[3*i], acoord[3*i+1], acoord[3*i+2]), (int32_t)i);
 
     // f = UDF - eps at the grid VERTICES (corner mapping v/res, spec 27 §4.3).
     std::vector<int> vcoord;
-    std::unordered_map<uint64_t, int> vmap;
-    vmap.reserve((size_t)Na * 3);
+    vcoord.reserve((size_t)Na * 4);
+    detail::FlatU64Map vmap((size_t)Na * 2);
     for (int64_t i = 0; i < Na; ++i)
         for (int dx = 0; dx < 2; ++dx) for (int dy = 0; dy < 2; ++dy) for (int dz = 0; dz < 2; ++dz) {
             const int x = acoord[3*i] + dx, y = acoord[3*i+1] + dy, z = acoord[3*i+2] + dz;
-            if (vmap.emplace(key3(x, y, z), (int)(vcoord.size() / 3)).second) {
+            if (vmap.emplace(key3(x, y, z), (int32_t)(vcoord.size() / 3)).second) {
                 vcoord.push_back(x); vcoord.push_back(y); vcoord.push_back(z);
             }
         }
@@ -202,8 +205,8 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         }
     });
     auto fval = [&](int x, int y, int z) -> float {
-        auto it = vmap.find(key3(x, y, z));
-        return it == vmap.end() ? 1e9f : fvert[it->second];
+        const int32_t idx = vmap.find(key3(x, y, z));
+        return idx < 0 ? 1e9f : fvert[idx];
     };
 
     if (std::getenv("TRELLIS_REMESH_TETS")) {
@@ -253,8 +256,11 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         for (int64_t i = 0; i < Na; ++i) {
             const int x = acoord[3*i], y = acoord[3*i+1], z = acoord[3*i+2];
             int corner[8];
-            for (int mask = 0; mask < 8; ++mask)
-                corner[mask] = vmap.at(key3(x + (mask & 1), y + ((mask >> 1) & 1), z + ((mask >> 2) & 1)));
+            for (int mask = 0; mask < 8; ++mask) {
+                const int32_t idx = vmap.find(key3(x + (mask & 1), y + ((mask >> 1) & 1), z + ((mask >> 2) & 1)));
+                if (idx < 0) throw std::runtime_error("remesh_tets: missing grid corner");
+                corner[mask] = idx;
+            }
             for (const auto& perm : PERM) {
                 const int tet[4] = {corner[0], corner[1 << perm[0]],
                                     corner[(1 << perm[0]) | (1 << perm[1])], corner[7]};
@@ -332,30 +338,51 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         {{0,0,0}, {1,0,0}, {1,0,1}, {0,0,1}},
         {{0,0,0}, {0,1,0}, {1,1,0}, {1,0,0}},
     };
-    std::vector<int32_t> qfaces;
-    qfaces.reserve((size_t)Na * 6);
-    std::vector<uint8_t> used((size_t)Na, 0);
-    for (int64_t i = 0; i < Na; ++i) {
-        const int vx = acoord[3*i], vy = acoord[3*i+1], vz = acoord[3*i+2];
-        for (int axis = 0; axis < 3; ++axis) {
-            const int dir = owned[3*i + axis];
-            if (!dir) continue;
-            int q[4];
-            bool ok = true;
-            for (int k = 0; k < 4 && ok; ++k) {
-                auto it = vox.find(key3(vx + OFF[axis][k][0], vy + OFF[axis][k][1], vz + OFF[axis][k][2]));
-                if (it == vox.end()) ok = false;
-                else q[k] = it->second;
-            }
-            if (!ok) continue;
-            static const int S1N[6] = {0, 1, 2, 0, 2, 3};
-            static const int S1P[6] = {0, 2, 1, 0, 3, 2};
-            const int* sp = dir > 0 ? S1P : S1N;
-            for (int k = 0; k < 6; ++k) qfaces.push_back(q[sp[k]]);
-            for (int k = 0; k < 4; ++k) used[q[k]] = 1;
+    const int nt = (int)std::max(1u, std::thread::hardware_concurrency());
+    std::vector<std::vector<int32_t>> tq((size_t)nt);
+    {
+        std::vector<std::thread> ts;
+        const int64_t chunk = (Na + nt - 1) / nt;
+        for (int t = 0; t < nt; ++t) {
+            const int64_t b = (int64_t)t * chunk, e = std::min(Na, b + chunk);
+            if (b >= e) break;
+            ts.emplace_back([&, t, b, e]() {
+                auto& lq = tq[(size_t)t];
+                lq.reserve((size_t)(e - b) * 6);
+                static const int S1N[6] = {0, 1, 2, 0, 2, 3};
+                static const int S1P[6] = {0, 2, 1, 0, 3, 2};
+                for (int64_t i = b; i < e; ++i) {
+                    const int vx = acoord[3*i], vy = acoord[3*i+1], vz = acoord[3*i+2];
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const int dir = owned[3*i + axis];
+                        if (!dir) continue;
+                        int q[4];
+                        bool ok = true;
+                        for (int k = 0; k < 4 && ok; ++k) {
+                            const int32_t idx = vox.find(key3(vx + OFF[axis][k][0], vy + OFF[axis][k][1], vz + OFF[axis][k][2]));
+                            if (idx < 0) ok = false;
+                            else q[k] = idx;
+                        }
+                        if (!ok) continue;
+                        const int* sp = dir > 0 ? S1P : S1N;
+                        for (int k = 0; k < 6; ++k) lq.push_back(q[sp[k]]);
+                    }
+                }
+            });
         }
+        for (auto& th : ts) th.join();
     }
-    if (qfaces.empty()) return out;
+    size_t total_q = 0;
+    for (const auto& lq : tq) total_q += lq.size();
+    if (total_q == 0) return out;
+    std::vector<int32_t> qfaces;
+    qfaces.reserve(total_q);
+    std::vector<uint8_t> used((size_t)Na, 0);
+    for (auto& lq : tq) {
+        for (int32_t v : lq) used[v] = 1;
+        qfaces.insert(qfaces.end(), lq.begin(), lq.end());
+        std::vector<int32_t>().swap(lq);
+    }
 
     // Compact used dual vertices; map back to world coordinates.
     std::vector<int32_t> remap((size_t)Na, -1);
@@ -377,7 +404,7 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
             for (int axis = 0; axis < 3; ++axis) {
                 int corner[3] = {base[0], base[1], base[2]};
                 ++corner[axis];
-                if (vox.find(key3(corner[0], corner[1], corner[2])) == vox.end()) continue;
+                if (vox.find(key3(corner[0], corner[1], corner[2])) < 0) continue;
                 const int u = (axis + 1) % 3, v = (axis + 2) % 3;
                 auto sign = [&](int du, int dv) {
                     int p[3] = {corner[0], corner[1], corner[2]};

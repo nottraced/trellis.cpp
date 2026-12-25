@@ -1,3 +1,4 @@
+#include "flat_u64_map.h"
 #include "uv_bake.h"
 #include "voxel_pbr_sampler.h"
 #include "xatlas.h"
@@ -210,11 +211,16 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
         colors3 = nullptr;
     }
     const float eps2 = step * step;
-    auto ckey = [](int64_t x, int64_t y, int64_t z) {
-        return ((uint64_t)(uint32_t)(int32_t)x << 42) ^ ((uint64_t)(uint32_t)(int32_t)y << 21) ^ (uint64_t)(uint32_t)(int32_t)z;
+    auto ckey = [](int64_t x, int64_t y, int64_t z) -> uint64_t {
+        // Mask to 21 bits/axis so negative cells never bleed across fields and UINT64_MAX stays free.
+        return ((uint64_t)(x & 0x1FFFFF) << 42) |
+               ((uint64_t)(y & 0x1FFFFF) << 21) |
+               (uint64_t)(z & 0x1FFFFF);
     };
-    std::unordered_map<uint64_t, std::vector<int>> cells;
-    cells.reserve((size_t)V * 2);
+    // Flat open-addressing hash (cell -> head vertex) + intrusive next list: zero per-cell heap allocs.
+    detail::FlatU64Map cells((size_t)V);
+    std::vector<int32_t> next_v;
+    next_v.reserve((size_t)V);
     std::vector<int> remap((size_t)V);
     std::vector<float> nv; nv.reserve(verts.size());
     std::vector<float> ncol; if (colors3) ncol.reserve(colors3->size());
@@ -228,9 +234,7 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
         for (int dz = -1; dz <= 1 && found < 0; ++dz)
         for (int dy = -1; dy <= 1 && found < 0; ++dy)
         for (int dx = -1; dx <= 1 && found < 0; ++dx) {
-            auto it = cells.find(ckey(cx+dx, cy+dy, cz+dz));
-            if (it == cells.end()) continue;
-            for (int c : it->second) {
+            for (int32_t c = cells.find(ckey(cx+dx, cy+dy, cz+dz)); c >= 0; c = next_v[(size_t)c]) {
                 const float ex = nv[3*c]-p[0], ey = nv[3*c+1]-p[1], ez = nv[3*c+2]-p[2];
                 if (ex*ex + ey*ey + ez*ez <= eps2) { found = c; break; }
             }
@@ -239,7 +243,8 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
             found = keep++;
             nv.insert(nv.end(), p, p + 3);
             if (colors3) ncol.insert(ncol.end(), &(*colors3)[3*v], &(*colors3)[3*v] + 3);
-            cells[ckey(cx, cy, cz)].push_back(found);
+            const int32_t prev = cells.exchange(ckey(cx, cy, cz), found);
+            next_v.push_back(prev);
         }
         remap[v] = found;
     }
@@ -1492,16 +1497,38 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
     // face to its best axis (by |n|, sign from n) along which it is actually
     // the visible surface. Faces visible along no axis keep their dominant
     // bucket and lose the later depth-tested raster fairly.
+    const int nthreads = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+    auto par_for = [&](int count, const std::function<void(int, int, int)>& fn) {
+        if (count <= 0) return;
+        const int nt = (count < 4096) ? 1 : std::min(nthreads, count);
+        if (nt == 1) { fn(0, 0, count); return; }
+        std::vector<std::thread> pool;
+        pool.reserve((size_t)nt);
+        const int chunk = (count + nt - 1) / nt;
+        for (int t = 0; t < nt; ++t) {
+            const int b = t * chunk, e = std::min(count, b + chunk);
+            if (b >= e) break;
+            pool.emplace_back(fn, t, b, e);
+        }
+        for (auto& th : pool) th.join();
+    };
+
     std::vector<float> fnorm((size_t)F * 3);
-    float mean_edge = 0.f;
-    for (int f = 0; f < F; ++f) {
-        const int a = faces[3*f], b = faces[3*f+1], c = faces[3*f+2];
-        float e1[3], e2[3];
-        for (int k = 0; k < 3; ++k) { e1[k] = verts[3*b+k]-verts[3*a+k]; e2[k] = verts[3*c+k]-verts[3*a+k]; }
-        fnorm[3*f+0]=e1[1]*e2[2]-e1[2]*e2[1]; fnorm[3*f+1]=e1[2]*e2[0]-e1[0]*e2[2]; fnorm[3*f+2]=e1[0]*e2[1]-e1[1]*e2[0];
-        mean_edge += std::sqrt(e1[0]*e1[0]+e1[1]*e1[1]+e1[2]*e1[2]);
-    }
-    mean_edge /= (float)F;
+    std::vector<double> edge_sum((size_t)nthreads, 0.0);
+    par_for(F, [&](int tid, int b, int e) {
+        double local = 0.0;
+        for (int f = b; f < e; ++f) {
+            const int a = faces[3*f], bb = faces[3*f+1], c = faces[3*f+2];
+            float e1[3], e2[3];
+            for (int k = 0; k < 3; ++k) { e1[k] = verts[3*bb+k]-verts[3*a+k]; e2[k] = verts[3*c+k]-verts[3*a+k]; }
+            fnorm[3*f+0]=e1[1]*e2[2]-e1[2]*e2[1]; fnorm[3*f+1]=e1[2]*e2[0]-e1[0]*e2[2]; fnorm[3*f+2]=e1[0]*e2[1]-e1[1]*e2[0];
+            local += std::sqrt(e1[0]*e1[0]+e1[1]*e1[1]+e1[2]*e1[2]);
+        }
+        edge_sum[(size_t)tid] = local;
+    });
+    double total_edge = 0.0;
+    for (double s : edge_sum) total_edge += s;
+    const float mean_edge = (float)(total_edge / (double)F);
     const float eps = 2.f * mean_edge;
 
     // global projected bbox per axis (depth maps cover the whole mesh)
@@ -1520,29 +1547,40 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
         fx = (uu - gmin[ax][0]) / std::max(1e-6f, gmax[ax][0]-gmin[ax][0]) * (D-1);
         fy = (vv - gmin[ax][1]) / std::max(1e-6f, gmax[ax][1]-gmin[ax][1]) * (D-1);
     };
-    for (int f = 0; f < F; ++f) {
-        const int i0 = faces[3*f], i1 = faces[3*f+1], i2 = faces[3*f+2];
-        for (int ax = 0; ax < 3; ++ax) {
-            float px[3], py[3], pd[3];
-            const int vi[3] = {i0, i1, i2};
-            for (int j = 0; j < 3; ++j) {
-                dtex(ax, verts[3*vi[j]+UAX[ax]], verts[3*vi[j]+VAX[ax]], px[j], py[j]);
-                pd[j] = verts[3*vi[j]+ax];
+    {
+        // One thread per axis: disjoint dmin/dmax slices, zero races, bit-exact.
+        auto raster_axis = [&](int ax) {
+            float* amin = dmin.data() + (size_t)ax * D * D;
+            float* amax = dmax.data() + (size_t)ax * D * D;
+            for (int f = 0; f < F; ++f) {
+                const int vi[3] = {faces[3*f], faces[3*f+1], faces[3*f+2]};
+                float px[3], py[3], pd[3];
+                for (int j = 0; j < 3; ++j) {
+                    dtex(ax, verts[3*vi[j]+UAX[ax]], verts[3*vi[j]+VAX[ax]], px[j], py[j]);
+                    pd[j] = verts[3*vi[j]+ax];
+                }
+                int x0=(int)std::floor(std::min({px[0],px[1],px[2]})), x1=(int)std::ceil(std::max({px[0],px[1],px[2]}));
+                int y0=(int)std::floor(std::min({py[0],py[1],py[2]})), y1=(int)std::ceil(std::max({py[0],py[1],py[2]}));
+                x0=std::max(0,x0); y0=std::max(0,y0); x1=std::min(D-1,x1); y1=std::min(D-1,y1);
+                float d=(py[1]-py[2])*(px[0]-px[2])+(px[2]-px[1])*(py[0]-py[2]); if (std::fabs(d)<1e-9f) continue;
+                for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x){
+                    float fx=x+0.5f, fy=y+0.5f;
+                    float w0=((py[1]-py[2])*(fx-px[2])+(px[2]-px[1])*(fy-py[2]))/d;
+                    float w1=((py[2]-py[0])*(fx-px[2])+(px[0]-px[2])*(fy-py[2]))/d;
+                    float w2=1-w0-w1;
+                    if (w0<-0.05f||w1<-0.05f||w2<-0.05f) continue;
+                    const float dep = w0*pd[0]+w1*pd[1]+w2*pd[2];
+                    const size_t t = (size_t)y*D + x;
+                    amin[t]=std::min(amin[t],dep); amax[t]=std::max(amax[t],dep);
+                }
             }
-            int x0=(int)std::floor(std::min({px[0],px[1],px[2]})), x1=(int)std::ceil(std::max({px[0],px[1],px[2]}));
-            int y0=(int)std::floor(std::min({py[0],py[1],py[2]})), y1=(int)std::ceil(std::max({py[0],py[1],py[2]}));
-            x0=std::max(0,x0); y0=std::max(0,y0); x1=std::min(D-1,x1); y1=std::min(D-1,y1);
-            float d=(py[1]-py[2])*(px[0]-px[2])+(px[2]-px[1])*(py[0]-py[2]); if (std::fabs(d)<1e-9f) continue;
-            for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x){
-                float fx=x+0.5f, fy=y+0.5f;
-                float w0=((py[1]-py[2])*(fx-px[2])+(px[2]-px[1])*(fy-py[2]))/d;
-                float w1=((py[2]-py[0])*(fx-px[2])+(px[0]-px[2])*(fy-py[2]))/d;
-                float w2=1-w0-w1;
-                if (w0<-0.05f||w1<-0.05f||w2<-0.05f) continue;
-                const float dep = w0*pd[0]+w1*pd[1]+w2*pd[2];
-                const size_t t = (size_t)ax*D*D + (size_t)y*D + x;
-                dmin[t]=std::min(dmin[t],dep); dmax[t]=std::max(dmax[t],dep);
-            }
+        };
+        if (nthreads >= 2 && F >= 4096) {
+            std::thread t1(raster_axis, 1), t2(raster_axis, 2);
+            raster_axis(0);
+            t1.join(); t2.join();
+        } else {
+            raster_axis(0); raster_axis(1); raster_axis(2);
         }
     }
 
@@ -1572,21 +1610,28 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
     // stacked surfaces cannot share one projected texel, so the hidden layer
     // gets its own chart. Buckets 0..5 = visible, 6..11 = occluded layer.
     std::vector<int> fbucket((size_t)F);
-    int reassigned = 0, layered = 0;
-    for (int f = 0; f < F; ++f) {
-        const float* n = &fnorm[3*f];
-        const float nlen = std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
-        int order[3] = {0, 1, 2};
-        std::sort(order, order+3, [&](int a, int b){ return std::fabs(n[a]) > std::fabs(n[b]); });
-        const int primary = order[0]*2 + (n[order[0]] >= 0 ? 0 : 1);
-        fbucket[f] = 6 + primary;
-        for (int k = 0; k < 3; ++k) {
-            const int ax = order[k], dir = n[ax] >= 0 ? 0 : 1;
-            if (k > 0 && std::fabs(n[ax]) < 0.35f * nlen) break;
-            if (visible(f, ax, dir)) { fbucket[f] = ax*2 + dir; if (k > 0) ++reassigned; break; }
+    std::vector<int> reass_t((size_t)nthreads, 0), layer_t((size_t)nthreads, 0);
+    par_for(F, [&](int tid, int b, int e) {
+        int lr = 0, ll = 0;
+        for (int f = b; f < e; ++f) {
+            const float* n = &fnorm[3*f];
+            const float nlen = std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
+            int order[3] = {0, 1, 2};
+            std::sort(order, order+3, [&](int a, int bb){ return std::fabs(n[a]) > std::fabs(n[bb]); });
+            const int primary = order[0]*2 + (n[order[0]] >= 0 ? 0 : 1);
+            fbucket[f] = 6 + primary;
+            for (int k = 0; k < 3; ++k) {
+                const int ax = order[k], dir = n[ax] >= 0 ? 0 : 1;
+                if (k > 0 && std::fabs(n[ax]) < 0.35f * nlen) break;
+                if (visible(f, ax, dir)) { fbucket[f] = ax*2 + dir; if (k > 0) ++lr; break; }
+            }
+            if (fbucket[f] >= 6) ++ll;
         }
-        if (fbucket[f] >= 6) ++layered;
-    }
+        reass_t[(size_t)tid] = lr;
+        layer_t[(size_t)tid] = ll;
+    });
+    int reassigned = 0, layered = 0;
+    for (int t = 0; t < nthreads; ++t) { reassigned += reass_t[(size_t)t]; layered += layer_t[(size_t)t]; }
 
     // 2) per-bucket: dedup vertices used, compute projected (u,v) bbox
     const int NB = 12;
@@ -1633,9 +1678,8 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
     { int fo = 0; for (int g = 0; g < NB; ++g) for (auto& t : bfaces[g]) {
         out.faces[3*fo+0]=base_local[g]+t[0]; out.faces[3*fo+1]=base_local[g]+t[1]; out.faces[3*fo+2]=base_local[g]+t[2]; ++fo; } }
 
-    // 4) depth-tested rasterization: on residual within-bucket overlap the
-    // surface nearest the projection direction owns the texel (outermost wins),
-    // instead of whatever face happened to rasterize last.
+    // 4) depth-tested rasterization: row-band parallel (disjoint Y bands -> zero races,
+    // ascending face order per band -> bit-exact vs single-threaded).
     out.T = T; out.base.assign((size_t)T*T*4,0); out.mr.assign((size_t)T*T*4,0);
     std::vector<uint8_t> mask((size_t)T*T,0);
     std::vector<float> zbuf((size_t)T*T, -1e30f);
@@ -1644,44 +1688,79 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
     std::vector<int> fgroup((size_t)Fo);
     { int fo = 0; for (int g = 0; g < NB; ++g) for (size_t i = 0; i < bfaces[g].size(); ++i) fgroup[fo++] = g; }
     auto u8 = [](float v){ v=v*255.f; return (uint8_t)(v<0?0:(v>255?255:v)); };
-    for (int f = 0; f < Fo; ++f) {
-        int idx[3] = { out.faces[3*f], out.faces[3*f+1], out.faces[3*f+2] };
-        const int gax = (fgroup[f]%6)/2;
-        const float gsign = (fgroup[f]%2 == 0) ? 1.f : -1.f;
-        float px[3], py[3], pz[3];
-        for (int j=0;j<3;++j){ px[j]=out.uv[2*idx[j]]*T; py[j]=out.uv[2*idx[j]+1]*T;
-            pz[j]=gsign*out.verts[3*idx[j]+gax]; }
-        int x0=(int)std::floor(std::min({px[0],px[1],px[2]})), x1=(int)std::ceil(std::max({px[0],px[1],px[2]}));
-        int y0=(int)std::floor(std::min({py[0],py[1],py[2]})), y1=(int)std::ceil(std::max({py[0],py[1],py[2]}));
-        x0=std::max(0,x0); y0=std::max(0,y0); x1=std::min(T-1,x1); y1=std::min(T-1,y1);
-        float d=(py[1]-py[2])*(px[0]-px[2])+(px[2]-px[1])*(py[0]-py[2]); if (std::fabs(d)<1e-9f) continue;
-        for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x){
-            float fx=x+0.5f, fy=y+0.5f;
-            float w0=((py[1]-py[2])*(fx-px[2])+(px[2]-px[1])*(fy-py[2]))/d;
-            float w1=((py[2]-py[0])*(fx-px[2])+(px[0]-px[2])*(fy-py[2]))/d;
-            float w2=1-w0-w1;
-            if (w0<-0.001f||w1<-0.001f||w2<-0.001f) continue;
-            size_t t=(size_t)y*T+x;
-            const float dep = w0*pz[0]+w1*pz[1]+w2*pz[2];
-            if (mask[t] && dep < zbuf[t]) continue;
-            float s[6];
-            bool have = false;
-            if (vs) {
-                float p[3];
-                for (int a = 0; a < 3; ++a)
-                    p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
-                have = vs->sample(p, s);
-            } else if (!pbr6.empty()) {
-                for (int k = 0; k < 6; ++k)
-                    s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
-                have = true;
+    {
+        const int target_bands = std::max(1, nthreads * 4);
+        const int band_h = std::max(16, (T + target_bands - 1) / target_bands);
+        const int n_bands = (T + band_h - 1) / band_h;
+        std::vector<std::vector<int32_t>> band_faces((size_t)n_bands);
+        for (int f = 0; f < Fo; ++f) {
+            const int i0 = out.faces[3*f], i1 = out.faces[3*f+1], i2 = out.faces[3*f+2];
+            const float py0 = out.uv[2*i0+1]*T, py1 = out.uv[2*i1+1]*T, py2 = out.uv[2*i2+1]*T;
+            const int y0 = std::max(0, (int)std::floor(std::min({py0, py1, py2})));
+            const int y1 = std::min(T - 1, (int)std::ceil(std::max({py0, py1, py2})));
+            if (y0 > y1) continue;
+            const int b0 = y0 / band_h, b1 = y1 / band_h;
+            for (int b = b0; b <= b1; ++b) band_faces[(size_t)b].push_back(f);
+        }
+        std::atomic<int> next_band{0};
+        auto worker = [&]() {
+            while (true) {
+                const int b = next_band.fetch_add(1, std::memory_order_relaxed);
+                if (b >= n_bands) break;
+                const int by0 = b * band_h;
+                const int by1 = std::min(T, by0 + band_h);
+                for (int32_t f : band_faces[(size_t)b]) {
+                    const int idx[3] = { out.faces[3*f], out.faces[3*f+1], out.faces[3*f+2] };
+                    const int gax = (fgroup[f]%6)/2;
+                    const float gsign = (fgroup[f]%2 == 0) ? 1.f : -1.f;
+                    float px[3], py[3], pz[3];
+                    for (int j=0;j<3;++j){ px[j]=out.uv[2*idx[j]]*T; py[j]=out.uv[2*idx[j]+1]*T;
+                        pz[j]=gsign*out.verts[3*idx[j]+gax]; }
+                    int x0=(int)std::floor(std::min({px[0],px[1],px[2]})), x1=(int)std::ceil(std::max({px[0],px[1],px[2]}));
+                    int y0=(int)std::floor(std::min({py[0],py[1],py[2]})), y1=(int)std::ceil(std::max({py[0],py[1],py[2]}));
+                    x0=std::max(0,x0); y0=std::max(by0,y0); x1=std::min(T-1,x1); y1=std::min(by1-1,y1);
+                    if (x0 > x1 || y0 > y1) continue;
+                    const float d=(py[1]-py[2])*(px[0]-px[2])+(px[2]-px[1])*(py[0]-py[2]);
+                    if (std::fabs(d)<1e-9f) continue;
+                    for (int y=y0;y<=y1;++y) for (int x=x0;x<=x1;++x){
+                        const float fx=x+0.5f, fy=y+0.5f;
+                        const float w0=((py[1]-py[2])*(fx-px[2])+(px[2]-px[1])*(fy-py[2]))/d;
+                        const float w1=((py[2]-py[0])*(fx-px[2])+(px[0]-px[2])*(fy-py[2]))/d;
+                        const float w2=1-w0-w1;
+                        if (w0<-0.001f||w1<-0.001f||w2<-0.001f) continue;
+                        const size_t t=(size_t)y*T+x;
+                        const float dep = w0*pz[0]+w1*pz[1]+w2*pz[2];
+                        if (mask[t] && dep < zbuf[t]) continue;
+                        float s[6];
+                        bool have = false;
+                        if (vs) {
+                            float p[3];
+                            for (int a = 0; a < 3; ++a)
+                                p[a] = w0*out.verts[3*idx[0]+a] + w1*out.verts[3*idx[1]+a] + w2*out.verts[3*idx[2]+a];
+                            have = vs->sample(p, s);
+                        } else if (!pbr6.empty()) {
+                            for (int k = 0; k < 6; ++k)
+                                s[k] = w0*vp[6*idx[0]+k]+w1*vp[6*idx[1]+k]+w2*vp[6*idx[2]+k];
+                            have = true;
+                        }
+                        if (!have) continue;
+                        zbuf[t] = dep;
+                        out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
+                        out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
+                        mask[t]=1;
+                        if (!owner.empty()) owner[t]=f;
+                    }
+                }
             }
-            if (!have) continue;
-            zbuf[t] = dep;
-            out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
-            out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
-            mask[t]=1;
-            if (!owner.empty()) owner[t]=f;
+        };
+        const int nt = (nthreads > 1 && Fo >= 256) ? std::min(nthreads, n_bands) : 1;
+        if (nt == 1) {
+            worker();
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t)nt);
+            for (int t = 0; t < nt; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
         }
     }
     if (!owner.empty()) bake_normals(out, owner, *nsrc);

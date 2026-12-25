@@ -361,15 +361,23 @@ static int export_textured_mesh(trellis::Mesh& mesh,
             return 0;
 #endif
         }
+        const double pt0 = now();
+        double dt_weld = 0, dt_fill = 0, dt_bvh = 0, dt_remesh = 0, dt_clean = 0;
+        double dt_decim = 0, dt_post_decim = 0, dt_nrm_bvh = 0, dt_uv = 0, dt_glb = 0;
+        double pts = pt0;
         trellis::weld_vertices(mesh.verts, mesh.faces, colors.empty() ? nullptr : &colors,
                                1.0f / ((float)geom_res * 8.0f));
+        dt_weld = now() - pts; pts = now();
         trellis::fill_small_holes(mesh.faces);
+        dt_fill = now() - pts; pts = now();
         trellis::TriBvh bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
                                                      mesh.faces.data(), mesh.F());
+        dt_bvh = now() - pts; pts = now();
         int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
         trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
                                                           mesh.faces.data(), mesh.F(),
                                                           bvh, geom_res, remesh_band);
+        dt_remesh = now() - pts; pts = now();
         if (rm.F() > 0) {
             trellis::clean_mesh(rm.V(), rm.faces);
             if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
@@ -378,13 +386,16 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                 fflush(stdout);
             }
         }
+        dt_clean = now() - pts; pts = now();
         const std::vector<float>& sverts = rm.F() > 0 ? rm.verts : mesh.verts;
         const std::vector<int32_t>& sfaces = rm.F() > 0 ? rm.faces : mesh.faces;
         std::vector<float> dv, dp; std::vector<int32_t> df;
         if (cfg.decim > 0) {
             trellis::decimate_cluster(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, {}, cfg.decim, dv, df, dp);
+            dt_decim = now() - pts; pts = now();
         } else if (cfg.decim == 0) {
             dv = sverts; df = sfaces;
+            dt_decim = now() - pts; pts = now();
         } else {
             const int qem_target = trellis::qem_face_target(cfg);
             printf("  QEM simplify: F=%d -> target %d faces%s\n", (int)sfaces.size()/3, qem_target,
@@ -392,6 +403,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
             fflush(stdout);
             trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3,
                                   qem_target, dv, df);
+            dt_decim = now() - pts; pts = now();
             if (!std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
                 !std::getenv("TRELLIS_QEM_COLLISION_GUARD")) {
                 trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)geom_res * 8.0f));
@@ -401,6 +413,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                 int ndrop2 = trellis::drop_small_components(dv, df, 0.03f);
                 if (ndrop2) { printf("  decimated postproc: dropped %d more comps -> F=%d\n", ndrop2, (int)df.size()/3); fflush(stdout); }
             }
+            dt_post_decim = now() - pts; pts = now();
         }
         if (std::getenv("TRELLIS_RETOPO_SHAPE_REPAIR")) {
             float minimum_angle = 1.0f;
@@ -433,6 +446,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         const int dV = (int)dv.size()/3, dF = (int)df.size()/3;
         trellis::TriBvh nbvh;
         trellis::NormalSource nsrc;
+        pts = now();
         if (cfg.normal_map && rm.F() > 0) {
             const double tn0 = now();
             nbvh = trellis::TriBvh::build(rm.verts.data(), rm.V(), rm.faces.data(), rm.F());
@@ -442,12 +456,14 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         } else if (cfg.normal_map) {
             printf("  normal map: skipped (remesh empty, no dense shell to bake from)\n");
         }
+        dt_nrm_bvh = now() - pts; pts = now();
         const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
         trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh};
         const std::vector<float> no_vp;
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
                                       : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp);
         if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox, nsp);
+        dt_uv = now() - pts; pts = now();
         if (bm.ok()) {
             if (pix) pixal3d_to_trellis_frame(bm.verts);
             if (refine_norm) trellis::restore_mesh_transform(bm.verts, *refine_norm);
@@ -458,6 +474,10 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                                         /*use_webp=*/cfg.webp != 0,
                                         bm.nrm.empty() ? nullptr : bm.nrm.data(),
                                         bm.tangents.empty() ? nullptr : bm.tangents.data());
+            dt_glb = now() - pts;
+            printf("  [post-time] weld=%.2fs fill=%.2fs bvh=%.2fs remesh=%.2fs clean=%.2fs decim=%.2fs post_decim=%.2fs nrm_bvh=%.2fs uv=%.2fs glb=%.2fs total=%.2fs\n",
+                   dt_weld, dt_fill, dt_bvh, dt_remesh, dt_clean, dt_decim, dt_post_decim, dt_nrm_bvh, dt_uv, dt_glb, now() - pt0);
+            fflush(stdout);
             static const bool dump_tex_env = []() {
                 const char* e = std::getenv("TRELLIS_DUMP_TEX");
                 return e && e[0] && e[0] != '0';
