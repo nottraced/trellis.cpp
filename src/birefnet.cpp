@@ -310,13 +310,42 @@ static void relu(Feat& x) { for (auto& v : x.d) if (v < 0) v = 0; }
 
 static Feat interp(const Feat& x, int Ho, int Wo) {                 // bilinear, align_corners=True
     Feat o; o.C = x.C; o.H = Ho; o.W = Wo; o.d.resize((size_t)x.C * Ho * Wo);
-    double sy = Ho > 1 ? (double)(x.H - 1) / (Ho - 1) : 0.0, sx = Wo > 1 ? (double)(x.W - 1) / (Wo - 1) : 0.0;
-    for (int ho = 0; ho < Ho; ++ho) { double fy = ho * sy; int y0 = (int)fy; int y1 = std::min(y0+1, x.H-1); double ly = fy - y0;
-        for (int wo = 0; wo < Wo; ++wo) { double fx = wo * sx; int x0 = (int)fx; int x1 = std::min(x0+1, x.W-1); double lx = fx - x0;
-            for (int ch = 0; ch < x.C; ++ch) { const float* s = &x.d[(size_t)ch*x.H*x.W];
-                double v = (1-ly)*(1-lx)*s[(size_t)y0*x.W+x0] + (1-ly)*lx*s[(size_t)y0*x.W+x1]
-                         + ly*(1-lx)*s[(size_t)y1*x.W+x0] + ly*lx*s[(size_t)y1*x.W+x1];
-                o.d[(size_t)ch*Ho*Wo + (size_t)ho*Wo + wo] = (float)v; } } }
+    const double sy = Ho > 1 ? (double)(x.H - 1) / (Ho - 1) : 0.0;
+    const double sx = Wo > 1 ? (double)(x.W - 1) / (Wo - 1) : 0.0;
+    std::vector<int> xs0((size_t)Wo), xs1((size_t)Wo);
+    std::vector<double> lxs((size_t)Wo);
+    for (int wo = 0; wo < Wo; ++wo) {
+        const double fx = wo * sx;
+        const int x0 = (int)fx;
+        xs0[(size_t)wo] = x0;
+        xs1[(size_t)wo] = std::min(x0 + 1, x.W - 1);
+        lxs[(size_t)wo] = fx - x0;
+    }
+    const size_t in_hw = (size_t)x.H * x.W;
+    const size_t out_hw = (size_t)Ho * Wo;
+    // Channel-outer loop eliminates 4 MB cache-stride thrashing on 192@1024x1024 (~201M floats).
+    for (int ch = 0; ch < x.C; ++ch) {
+        const float* s = &x.d[(size_t)ch * in_hw];
+        float* d = &o.d[(size_t)ch * out_hw];
+        for (int ho = 0; ho < Ho; ++ho) {
+            const double fy = ho * sy;
+            const int y0 = (int)fy;
+            const int y1 = std::min(y0 + 1, x.H - 1);
+            const double ly = fy - y0;
+            const double oy0 = 1.0 - ly;
+            const float* r0 = s + (size_t)y0 * x.W;
+            const float* r1 = s + (size_t)y1 * x.W;
+            float* dr = d + (size_t)ho * Wo;
+            for (int wo = 0; wo < Wo; ++wo) {
+                const int x0 = xs0[(size_t)wo], x1 = xs1[(size_t)wo];
+                const double lx = lxs[(size_t)wo];
+                const double ox0 = 1.0 - lx;
+                const double v = oy0 * ox0 * r0[x0] + oy0 * lx * r0[x1]
+                               + ly  * ox0 * r1[x0] + ly  * lx * r1[x1];
+                dr[wo] = (float)v;
+            }
+        }
+    }
     return o;
 }
 static Feat concat_ch(std::vector<const Feat*> fs) {               // along channel

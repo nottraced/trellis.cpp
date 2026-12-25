@@ -143,33 +143,52 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
         fflush(stdout);
     }
 
-    struct Span { int32_t node, begin, end; };
-    std::vector<Span> stack;
-    t.nodes_.push_back({});
-    stack.push_back({0, 0, (int32_t)F});
-    while (!stack.empty()) {
-        const Span s = stack.back(); stack.pop_back();
-        Node& n0 = t.nodes_[s.node];
-        float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
-        for (int32_t i = s.begin; i < s.end; ++i) {
+    struct Span { int32_t node, begin, end, depth; };
+    auto fill_bounds = [&](int32_t node_idx, int32_t begin, int32_t end, float bmin[3], float bmax[3]) {
+        bmin[0] = bmin[1] = bmin[2] = 1e30f;
+        bmax[0] = bmax[1] = bmax[2] = -1e30f;
+        for (int32_t i = begin; i < end; ++i) {
             const float* bb = &tri_bb[6 * (size_t)t.prim_[i]];
             for (int k = 0; k < 3; ++k) {
                 bmin[k] = std::min(bmin[k], bb[k]);
                 bmax[k] = std::max(bmax[k], bb[3+k]);
             }
         }
+        Node& n0 = t.nodes_[node_idx];
         std::memcpy(n0.bmin, bmin, 12);
         std::memcpy(n0.bmax, bmax, 12);
-        const int32_t cnt = s.end - s.begin;
-        if (cnt <= 4) {
-            n0.left = s.begin;
-            n0.count = cnt;
-            continue;
-        }
+    };
+    auto split_axis = [](const float bmin[3], const float bmax[3]) -> int {
         int axis = 0;
-        float ext[3] = {bmax[0]-bmin[0], bmax[1]-bmin[1], bmax[2]-bmin[2]};
+        const float ext[3] = {bmax[0]-bmin[0], bmax[1]-bmin[1], bmax[2]-bmin[2]};
         if (ext[1] > ext[axis]) axis = 1;
         if (ext[2] > ext[axis]) axis = 2;
+        return axis;
+    };
+
+    const int hw = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+    const bool use_par = (hw > 1 && F >= 100000);
+    // Split top 4 levels sequentially (up to 16 disjoint subtrees), then build subtrees in
+    // parallel into exact pre-allocated descendant ranges (bit-exact tree layout & adjacent children).
+    const int par_depth = use_par ? 4 : 1000000;
+    std::vector<Span> stack, tasks;
+    t.nodes_.push_back({});
+    stack.push_back({0, 0, (int32_t)F, 0});
+    while (!stack.empty()) {
+        const Span s = stack.back(); stack.pop_back();
+        float bmin[3], bmax[3];
+        fill_bounds(s.node, s.begin, s.end, bmin, bmax);
+        const int32_t cnt = s.end - s.begin;
+        if (cnt <= 4) {
+            t.nodes_[s.node].left = s.begin;
+            t.nodes_[s.node].count = cnt;
+            continue;
+        }
+        if (s.depth >= par_depth) {
+            tasks.push_back(s);
+            continue;
+        }
+        const int axis = split_axis(bmin, bmax);
         const int32_t mid = s.begin + cnt / 2;
         std::nth_element(t.prim_.begin() + s.begin, t.prim_.begin() + mid, t.prim_.begin() + s.end,
                          [&cent, axis](int32_t a, int32_t b) { return cent[3*a+axis] < cent[3*b+axis]; });
@@ -178,8 +197,66 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
         t.nodes_[s.node].count = 0;
         t.nodes_.push_back({});
         t.nodes_.push_back({});
-        stack.push_back({lc, s.begin, mid});
-        stack.push_back({lc + 1, mid, s.end});
+        stack.push_back({lc, s.begin, mid, s.depth + 1});
+        stack.push_back({lc + 1, mid, s.end, s.depth + 1});
+    }
+
+    if (!tasks.empty()) {
+        std::vector<int32_t> task_desc(tasks.size());
+        size_t total_nodes = t.nodes_.size();
+        std::unordered_map<int64_t, size_t> memo;
+        memo.reserve(64);
+        for (size_t k = 0; k < tasks.size(); ++k) {
+            task_desc[k] = (int32_t)total_nodes;
+            const size_t need = bvh_node_count_memo(tasks[k].end - tasks[k].begin, memo);
+            total_nodes += need - 1;   // root slot tasks[k].node is already allocated
+        }
+        t.nodes_.resize(total_nodes);
+        auto build_task = [&](size_t k) {
+            struct SubSpan { int32_t node, begin, end, desc_base; };
+            std::unordered_map<int64_t, size_t> lmemo;
+            lmemo.reserve(64);
+            std::vector<SubSpan> lstack;
+            lstack.reserve(64);
+            lstack.push_back({tasks[k].node, tasks[k].begin, tasks[k].end, task_desc[k]});
+            while (!lstack.empty()) {
+                const SubSpan s = lstack.back(); lstack.pop_back();
+                float bmin[3], bmax[3];
+                fill_bounds(s.node, s.begin, s.end, bmin, bmax);
+                const int32_t cnt = s.end - s.begin;
+                if (cnt <= 4) {
+                    t.nodes_[s.node].left = s.begin;
+                    t.nodes_[s.node].count = cnt;
+                    continue;
+                }
+                const int axis = split_axis(bmin, bmax);
+                const int32_t mid = s.begin + cnt / 2;
+                std::nth_element(t.prim_.begin() + s.begin, t.prim_.begin() + mid, t.prim_.begin() + s.end,
+                                 [&cent, axis](int32_t a, int32_t b) { return cent[3*a+axis] < cent[3*b+axis]; });
+                const int32_t lc = s.desc_base;
+                const int32_t rc = s.desc_base + 1;
+                t.nodes_[s.node].left = lc;
+                t.nodes_[s.node].count = 0;
+                const size_t ldesc = bvh_node_count_memo(mid - s.begin, lmemo) - 1;
+                lstack.push_back({lc, s.begin, mid, s.desc_base + 2});
+                lstack.push_back({rc, mid, s.end, (int32_t)(s.desc_base + 2 + ldesc)});
+            }
+        };
+        const int nt = std::min(hw, (int)tasks.size());
+        if (nt <= 1) {
+            for (size_t k = 0; k < tasks.size(); ++k) build_task(k);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(tasks.size());
+            for (size_t k = 0; k < tasks.size(); ++k) {
+                try {
+                    pool.emplace_back(build_task, k);
+                } catch (const std::system_error&) {
+                    build_task(k);
+                }
+            }
+            for (auto& th : pool) th.join();
+        }
     }
     return t;
 }

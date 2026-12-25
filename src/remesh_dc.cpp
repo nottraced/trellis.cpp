@@ -88,7 +88,11 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         // here before any geometry/BVH memory.  Cap only the replication memory;
         // the OR result and therefore the remesh are bit-for-bit equivalent.
         const size_t bytes_per_part = cand.size() * sizeof(uint64_t);
-        const size_t parts_budget = (size_t)1024 * 1024 * 1024; // 1 GiB
+        size_t parts_budget = (size_t)1024 * 1024 * 1024; // 1 GiB
+        if (const char* e = std::getenv("TRELLIS_REMESH_PARTS_GB")) {
+            const double gb = std::atof(e);
+            if (gb > 0.0) parts_budget = (size_t)(gb * 1024.0 * 1024.0 * 1024.0);
+        }
         const int mem_workers = bytes_per_part ? (int)std::max<size_t>(1, parts_budget / bytes_per_part) : hw;
         const int nt = std::max(1, std::min(hw, mem_workers));
         if (nt < hw) {
@@ -372,30 +376,101 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         }
         for (auto& th : ts) th.join();
     }
-    size_t total_q = 0;
-    for (const auto& lq : tq) total_q += lq.size();
+    std::vector<size_t> qoff((size_t)nt + 1, 0);
+    for (int t = 0; t < nt; ++t) qoff[(size_t)t + 1] = qoff[(size_t)t] + tq[(size_t)t].size();
+    const size_t total_q = qoff[(size_t)nt];
     if (total_q == 0) return out;
-    std::vector<int32_t> qfaces;
-    qfaces.reserve(total_q);
-    std::vector<uint8_t> used((size_t)Na, 0);
-    for (auto& lq : tq) {
-        for (int32_t v : lq) used[v] = 1;
-        qfaces.insert(qfaces.end(), lq.begin(), lq.end());
-        std::vector<int32_t>().swap(lq);
+    std::vector<int32_t> qfaces(total_q);
+    std::vector<std::atomic<uint8_t>> used((size_t)Na);
+    for (int64_t i = 0; i < Na; ++i) used[(size_t)i].store(0, std::memory_order_relaxed);
+    if (nt == 1 || total_q < 65536) {
+        for (int t = 0; t < nt; ++t) {
+            auto& lq = tq[(size_t)t];
+            if (lq.empty()) continue;
+            for (int32_t v : lq) used[(size_t)v].store(1, std::memory_order_relaxed);
+            std::copy(lq.begin(), lq.end(), qfaces.begin() + (ptrdiff_t)qoff[(size_t)t]);
+            std::vector<int32_t>().swap(lq);
+        }
+    } else {
+        std::vector<std::thread> ts;
+        ts.reserve((size_t)nt);
+        for (int t = 0; t < nt; ++t) {
+            if (tq[(size_t)t].empty()) continue;
+            ts.emplace_back([&, t]() {
+                auto& lq = tq[(size_t)t];
+                for (int32_t v : lq) {
+                    if (!used[(size_t)v].load(std::memory_order_relaxed))
+                        used[(size_t)v].store(1, std::memory_order_relaxed);
+                }
+                std::copy(lq.begin(), lq.end(), qfaces.begin() + (ptrdiff_t)qoff[(size_t)t]);
+                std::vector<int32_t>().swap(lq);
+            });
+        }
+        for (auto& th : ts) th.join();
     }
 
-    // Compact used dual vertices; map back to world coordinates.
+    // Compact used dual vertices (bit-exact order via parallel prefix sum); map back to world coords.
     std::vector<int32_t> remap((size_t)Na, -1);
     int nv2 = 0;
-    for (int64_t i = 0; i < Na; ++i)
-        if (used[i]) {
-            remap[i] = nv2++;
-            out.verts.push_back((dual[3*i]   / res - 0.5f) * scale);
-            out.verts.push_back((dual[3*i+1] / res - 0.5f) * scale);
-            out.verts.push_back((dual[3*i+2] / res - 0.5f) * scale);
+    {
+        const int vnt = (Na < 65536) ? 1 : std::min(nt, (int)Na);
+        const int64_t vchunk = (Na + vnt - 1) / vnt;
+        std::vector<int> vcnt((size_t)vnt, 0);
+        if (vnt == 1) {
+            int c = 0;
+            for (int64_t i = 0; i < Na; ++i) c += used[(size_t)i].load(std::memory_order_relaxed);
+            vcnt[0] = c;
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve((size_t)vnt);
+            for (int t = 0; t < vnt; ++t) {
+                const int64_t b = (int64_t)t * vchunk, e = std::min(Na, b + vchunk);
+                if (b >= e) continue;
+                ts.emplace_back([&, t, b, e]() {
+                    int c = 0;
+                    for (int64_t i = b; i < e; ++i) c += used[(size_t)i].load(std::memory_order_relaxed);
+                    vcnt[(size_t)t] = c;
+                });
+            }
+            for (auto& th : ts) th.join();
         }
+        std::vector<int> voff((size_t)vnt + 1, 0);
+        for (int t = 0; t < vnt; ++t) voff[(size_t)t + 1] = voff[(size_t)t] + vcnt[(size_t)t];
+        nv2 = voff[(size_t)vnt];
+        out.verts.resize((size_t)nv2 * 3);
+        auto scatter_v = [&](int t, int64_t b, int64_t e) {
+            int oi = voff[(size_t)t];
+            for (int64_t i = b; i < e; ++i) {
+                if (used[(size_t)i].load(std::memory_order_relaxed)) {
+                    remap[(size_t)i] = oi;
+                    out.verts[(size_t)oi * 3]     = (dual[(size_t)i * 3]     / res - 0.5f) * scale;
+                    out.verts[(size_t)oi * 3 + 1] = (dual[(size_t)i * 3 + 1] / res - 0.5f) * scale;
+                    out.verts[(size_t)oi * 3 + 2] = (dual[(size_t)i * 3 + 2] / res - 0.5f) * scale;
+                    ++oi;
+                }
+            }
+        };
+        if (vnt == 1) {
+            scatter_v(0, 0, Na);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve((size_t)vnt);
+            for (int t = 0; t < vnt; ++t) {
+                const int64_t b = (int64_t)t * vchunk, e = std::min(Na, b + vchunk);
+                if (b >= e) continue;
+                ts.emplace_back(scatter_v, t, b, e);
+            }
+            for (auto& th : ts) th.join();
+        }
+    }
     out.faces.resize(qfaces.size());
-    for (size_t k = 0; k < qfaces.size(); ++k) out.faces[k] = remap[qfaces[k]];
+    if (qfaces.size() < 65536) {
+        for (size_t k = 0; k < qfaces.size(); ++k) out.faces[k] = remap[(size_t)qfaces[k]];
+    } else {
+        parallel_for((int64_t)qfaces.size(), [&](int64_t b, int64_t e) {
+            for (int64_t k = b; k < e; ++k) out.faces[(size_t)k] = remap[(size_t)qfaces[(size_t)k]];
+        });
+    }
 
     if (std::getenv("TRELLIS_DIAG_DC_AMBIGUITY")) {
         int64_t ambiguous = 0;

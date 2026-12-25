@@ -1578,9 +1578,20 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     dt_shape = now() - st_t; st_t = now();
     trellis::Mesh mesh;
     trellis::ShapeOut so;
+    trellis::Model shape_dec_reuse;
+    bool shape_dec_live = false;
+    struct ShapeDecGuard { trellis::Model& m; bool& live; ~ShapeDecGuard() { if (live) { m.free(); live = false; } } } sd_guard{shape_dec_reuse, shape_dec_live};
     {
-        trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
-        so = trellis::shape_decode(m, slat_dn, shc, RES); m.free();
+        shape_dec_reuse = trellis::Model::load(M + "/shape_dec.gguf", gpu);
+        shape_dec_live = true;
+        so = trellis::shape_decode(shape_dec_reuse, slat_dn, shc, RES);
+        // Keep shape_dec.gguf loaded only if [6/7] will immediately run the mixed res-512 tex-guide
+        // decode (before tex_flow_512 loads — zero VRAM overlap with any flow model).
+        constexpr int DENSE_TEX_EARLY = 9000000;
+        const int early_tex_res = cfg.tex_res > 0 ? cfg.tex_res
+                                : (cascade && (int)so.coords.size() > DENSE_TEX_EARLY ? 512 : RES);
+        const bool need_tex_guide = do_tex && cascade && early_tex_res != RES && !pix && !refine;
+        if (!need_tex_guide) { shape_dec_reuse.free(); shape_dec_live = false; }
         printf("      decoded voxels @res%d = %d\n", so.res, (int)so.coords.size());
         mesh = trellis::dual_grid_to_mesh(so);
         // feats7 is consumed by dual_grid_to_mesh and is never referenced again.
@@ -1640,8 +1651,12 @@ int trellis_run(const trellis::TrellisParams& cfg) {
 
         if (mixed) {   // decode a res-512 shape (from the LR slat) to guide the res-512 tex decode
             const double t_tg = now();
-            trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
-            so_tex = trellis::shape_decode(m, lr_dn, coords, 512); m.free();
+            if (!shape_dec_live) {
+                shape_dec_reuse = trellis::Model::load(M + "/shape_dec.gguf", gpu);
+                shape_dec_live = true;
+            }
+            so_tex = trellis::shape_decode(shape_dec_reuse, lr_dn, coords, 512);
+            shape_dec_reuse.free(); shape_dec_live = false;
             dt_tex_guide = now() - t_tg;
             pbr_coords = &so_tex.coords; pbr_res = so_tex.res;
             // The texture decoder needs only coords+subdivision masks from this

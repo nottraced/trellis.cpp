@@ -46,8 +46,14 @@ struct VkCtx {
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t qfam = 0;
-    uint32_t mt_dev = UINT32_MAX;   // device-local
-    uint32_t mt_host = UINT32_MAX;  // host-visible + coherent (staging)
+    uint32_t mt_dev = UINT32_MAX;   // device-local (prefer non-host-visible VRAM)
+    uint32_t mt_up = UINT32_MAX;    // host-visible + coherent (upload staging)
+    uint32_t mt_dl = UINT32_MAX;    // host-visible + cached (download staging)
+    bool up_cached = false;
+    bool up_devlocal = false;
+    bool dl_cached = false;
+    bool dl_coherent = false;
+    VkDeviceSize non_coherent_atom = 1;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -58,8 +64,16 @@ struct VkCtx {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     Buf dbuf[6];                     // device-local: x, offset, mask, weight, bias, out
-    Buf staging;                     // host-visible upload/download scratch
+    VkBuffer bound_buf[6] = {};      // track currently bound descriptor handles
+    Buf staging_up;                  // host-visible upload scratch
+    Buf staging_dl;                  // host-cached (preferred) download scratch
 };
+
+static inline VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) {
+    if (a <= 1) return v;
+    const VkDeviceSize r = v % a;
+    return r ? (v + (a - r)) : v;
+}
 
 VkCtx g;
 std::mutex g_mu;
@@ -123,15 +137,37 @@ bool pick_device() {
 
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        uint32_t mt_dev = UINT32_MAX, mt_host = UINT32_MAX;
+        uint32_t mt_dev = UINT32_MAX, mt_up = UINT32_MAX, mt_dl = UINT32_MAX;
+        bool up_cached = false, up_devlocal = false, dl_cached = false, dl_coherent = false;
+        int best_dev_score = -1, best_up_score = -1, best_dl_score = -1;
         for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
-            if (mt_dev == UINT32_MAX && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) mt_dev = i;
-            if (mt_host == UINT32_MAX &&
-                (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-                (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) mt_host = i;
+            const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+            const bool dev_local = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            const bool host_vis  = (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            const bool host_coh  = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            const bool host_cach = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+
+            if (dev_local) {
+                const int score = host_vis ? 1 : 2;
+                if (score > best_dev_score) { best_dev_score = score; mt_dev = i; }
+            }
+            if (host_vis && host_coh) {
+                const int score = dev_local ? 1 : (host_cach ? 3 : 2);
+                if (score > best_up_score) {
+                    best_up_score = score; mt_up = i;
+                    up_cached = host_cach; up_devlocal = dev_local;
+                }
+            }
+            if (host_vis && host_cach) {
+                const int score = (host_coh ? 4 : 2) + (dev_local ? 0 : 1);
+                if (score > best_dl_score) {
+                    best_dl_score = score; mt_dl = i;
+                    dl_cached = true; dl_coherent = host_coh;
+                }
+            }
         }
-        if (mt_dev == UINT32_MAX || mt_host == UINT32_MAX) continue;
+        if (mt_dev == UINT32_MAX || mt_up == UINT32_MAX) continue;
+        if (mt_dl == UINT32_MAX) { mt_dl = mt_up; dl_cached = up_cached; dl_coherent = true; }
 
         VkDeviceSize heap = 0;
         for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
@@ -139,12 +175,18 @@ bool pick_device() {
                 heap = heap > mp.memoryHeaps[i].size ? heap : mp.memoryHeaps[i].size;
         if (rank > best_rank || (rank == best_rank && heap >= best_heap)) {
             best_rank = rank; best_heap = heap;
-            g.phys = pd; g.qfam = qi; g.mt_dev = mt_dev; g.mt_host = mt_host;
+            g.phys = pd; g.qfam = qi;
+            g.mt_dev = mt_dev; g.mt_up = mt_up; g.mt_dl = mt_dl;
+            g.up_cached = up_cached; g.up_devlocal = up_devlocal;
+            g.dl_cached = dl_cached; g.dl_coherent = dl_coherent;
+            g.non_coherent_atom = props.limits.nonCoherentAtomSize > 0 ? props.limits.nonCoherentAtomSize : 1;
             std::snprintf(best_name, sizeof(best_name), "%s", props.deviceName);
         }
     }
     if (g.phys != VK_NULL_HANDLE)
-        fprintf(stderr, "[deform_vk] using %s\n", best_name);
+        fprintf(stderr, "[deform_vk] using %s (dl_cached=%d dl_coherent=%d up_cached=%d up_devlocal=%d)\n",
+                best_name, g.dl_cached ? 1 : 0, g.dl_coherent ? 1 : 0,
+                g.up_cached ? 1 : 0, g.up_devlocal ? 1 : 0);
     return g.phys != VK_NULL_HANDLE;
 }
 
@@ -210,8 +252,9 @@ bool init_ctx() {
     return true;
 }
 
-bool ensure_buf(Buf& b, VkDeviceSize bytes, VkBufferUsageFlags usage, uint32_t memtype, bool map) {
+bool ensure_buf(Buf& b, VkDeviceSize bytes, VkBufferUsageFlags usage, uint32_t memtype, bool map, bool* recreated = nullptr) {
     if (b.cap >= bytes && b.buf != VK_NULL_HANDLE) return true;
+    if (recreated) *recreated = true;
     if (b.ptr) { vkUnmapMemory(g.dev, b.mem); b.ptr = nullptr; }
     if (b.buf) vkDestroyBuffer(g.dev, b.buf, nullptr);
     if (b.mem) vkFreeMemory(g.dev, b.mem, nullptr);
@@ -236,6 +279,19 @@ void mem_barrier(VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags ss, 
     vkCmdPipelineBarrier(g.cmd, ss, ds, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+bool invalidate_dl(VkDeviceSize offset, VkDeviceSize bytes) {
+    if (g.dl_coherent || bytes == 0) return true;
+    const VkDeviceSize a = g.non_coherent_atom;
+    const VkDeviceSize start = (offset / a) * a;
+    VkDeviceSize end = align_up(offset + bytes, a);
+    if (end > g.staging_dl.cap) end = g.staging_dl.cap;
+    VkMappedMemoryRange rng{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    rng.memory = g.staging_dl.mem;
+    rng.offset = start;
+    rng.size = end - start;
+    return vkInvalidateMappedMemoryRanges(g.dev, 1, &rng) == VK_SUCCESS;
+}
+
 bool run_vk(const float* x, int Cin, int H, int W,
             const float* offset, const float* mask,
             const float* weight, const float* bias, int Cout, int K, float* out) {
@@ -248,18 +304,22 @@ bool run_vk(const float* x, int Cin, int H, int W,
     const VkDeviceSize szOut = (VkDeviceSize)Cout * HW * 4;
     const VkDeviceSize sizes[6] = {szX, szOff, szMsk, szW, szB, szOut};
     const VkDeviceSize sumIn = szX + szOff + szMsk + szW + szB;
-    const VkDeviceSize stageSz = sumIn > szOut ? sumIn : szOut;
+    const VkDeviceSize dlSz = align_up(szOut, g.non_coherent_atom > 16 ? g.non_coherent_atom : 16);
 
     const VkBufferUsageFlags devUsage =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    for (int i = 0; i < 6; ++i)
-        if (!ensure_buf(g.dbuf[i], sizes[i], devUsage, g.mt_dev, false)) return false;
-    if (!ensure_buf(g.staging, stageSz,
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, g.mt_host, true))
+    bool desc_dirty = false;
+    for (int i = 0; i < 6; ++i) {
+        if (!ensure_buf(g.dbuf[i], sizes[i], devUsage, g.mt_dev, false, &desc_dirty)) return false;
+        if (g.bound_buf[i] != g.dbuf[i].buf) desc_dirty = true;
+    }
+    if (!ensure_buf(g.staging_up, sumIn, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g.mt_up, true))
+        return false;
+    if (!ensure_buf(g.staging_dl, dlSz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, g.mt_dl, true))
         return false;
 
-    // Pack the five inputs back-to-back in the staging buffer.
-    char* sp = (char*)g.staging.ptr;
+    // Pack the five inputs back-to-back in upload staging.
+    char* sp = (char*)g.staging_up.ptr;
     const VkDeviceSize inOff[5] = {0, szX, szX + szOff, szX + szOff + szMsk, szX + szOff + szMsk + szW};
     std::memcpy(sp + inOff[0], x, szX);
     std::memcpy(sp + inOff[1], offset, szOff);
@@ -268,14 +328,17 @@ bool run_vk(const float* x, int Cin, int H, int W,
     if (bias) std::memcpy(sp + inOff[4], bias, (size_t)Cout * 4);
     else std::memset(sp + inOff[4], 0, (size_t)szB);
 
-    VkDescriptorBufferInfo dbi[6]; VkWriteDescriptorSet w[6];
-    for (uint32_t i = 0; i < 6; ++i) {
-        dbi[i] = {g.dbuf[i].buf, 0, VK_WHOLE_SIZE};
-        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[i].dstSet = g.dset; w[i].dstBinding = i; w[i].descriptorCount = 1;
-        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &dbi[i];
+    if (desc_dirty) {
+        VkDescriptorBufferInfo dbi[6]; VkWriteDescriptorSet w[6];
+        for (uint32_t i = 0; i < 6; ++i) {
+            dbi[i] = {g.dbuf[i].buf, 0, VK_WHOLE_SIZE};
+            w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[i].dstSet = g.dset; w[i].dstBinding = i; w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &dbi[i];
+            g.bound_buf[i] = g.dbuf[i].buf;
+        }
+        vkUpdateDescriptorSets(g.dev, 6, w, 0, nullptr);
     }
-    vkUpdateDescriptorSets(g.dev, 6, w, 0, nullptr);
 
     PushConsts pc{Cin, H, W, Cout, K, K / 2, bias ? 1 : 0};
     const uint64_t total = (uint64_t)Cout * HW;
@@ -288,10 +351,10 @@ bool run_vk(const float* x, int Cin, int H, int W,
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHK(vkResetCommandBuffer(g.cmd, 0));
     VKCHK(vkBeginCommandBuffer(g.cmd, &bi));
-    // upload: staging -> device-local inputs
+    // upload: staging_up -> device-local inputs
     for (int i = 0; i < 5; ++i) {
         VkBufferCopy bc{inOff[i], 0, sizes[i]};
-        vkCmdCopyBuffer(g.cmd, g.staging.buf, g.dbuf[i].buf, 1, &bc);
+        vkCmdCopyBuffer(g.cmd, g.staging_up.buf, g.dbuf[i].buf, 1, &bc);
     }
     mem_barrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -301,9 +364,11 @@ bool run_vk(const float* x, int Cin, int H, int W,
     vkCmdDispatch(g.cmd, groups, 1, 1);
     mem_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    // download: device-local out -> staging[0]
+    // download: device-local out -> HOST_CACHED staging_dl[0]
     VkBufferCopy oc{0, 0, szOut};
-    vkCmdCopyBuffer(g.cmd, g.dbuf[5].buf, g.staging.buf, 1, &oc);
+    vkCmdCopyBuffer(g.cmd, g.dbuf[5].buf, g.staging_dl.buf, 1, &oc);
+    mem_barrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
     VKCHK(vkEndCommandBuffer(g.cmd));
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -311,8 +376,9 @@ bool run_vk(const float* x, int Cin, int H, int W,
     VKCHK(vkResetFences(g.dev, 1, &g.fence));
     VKCHK(vkQueueSubmit(g.queue, 1, &si, g.fence));
     VKCHK(vkWaitForFences(g.dev, 1, &g.fence, VK_TRUE, UINT64_MAX));
+    if (!invalidate_dl(0, szOut)) return false;
 
-    std::memcpy(out, g.staging.ptr, szOut);
+    std::memcpy(out, g.staging_dl.ptr, szOut);
     if (log_timing) {
         double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();

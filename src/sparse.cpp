@@ -583,7 +583,11 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
             // whole F32 input tensor on-device defeats C2S streaming for very dense shape
             // decoder stages (e.g. Cin=128,N~4.5M is >2 GiB before any workspace).  Stream
             // independent voxel ranges and stitch the tiny 8-channel logits on the host.
-            static constexpr int64_t kSubdivStreamVoxels = 65536;
+            int64_t kSubdivStreamVoxels = 65536;
+            if (const char* e = getenv("TRELLIS_SUBDIV_MAX_VOX")) {
+                const int64_t v = atoll(e);
+                if (v >= 1024) kSubdivStreamVoxels = std::min<int64_t>(v, kMulMatRowChunk);
+            }
             std::vector<float> out((size_t)8 * N);
             if (N > kSubdivStreamVoxels)
                 fprintf(stderr,
@@ -716,10 +720,28 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
     };
     auto gather_columns = [](const std::vector<float>& full, int C,
                              const std::vector<int32_t>& globals) {
-        std::vector<float> local((size_t)C * (globals.size() + 1), 0.0f);
-        for (size_t li = 0; li < globals.size(); ++li) {
-            const size_t src = (size_t)C * (size_t)globals[li];
-            std::copy_n(full.data() + src, C, local.data() + (size_t)C * li);
+        const size_t ng = globals.size();
+        std::vector<float> local((size_t)C * (ng + 1), 0.0f);
+        const int hw = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+        const int nt = (ng < 8192) ? 1 : std::min(hw, (int)ng);
+        auto copy_range = [&](size_t i0, size_t i1) {
+            for (size_t li = i0; li < i1; ++li) {
+                const size_t src = (size_t)C * (size_t)globals[li];
+                std::copy_n(full.data() + src, C, local.data() + (size_t)C * li);
+            }
+        };
+        if (nt == 1) {
+            copy_range(0, ng);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t)nt);
+            const size_t chunk = (ng + (size_t)nt - 1) / (size_t)nt;
+            for (int t = 0; t < nt; ++t) {
+                const size_t i0 = (size_t)t * chunk, i1 = std::min(ng, i0 + chunk);
+                if (i0 >= i1) break;
+                pool.emplace_back(copy_range, i0, i1);
+            }
+            for (auto& th : pool) th.join();
         }
         return local;
     };
@@ -752,8 +774,12 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
     int64_t chunk = std::max<int64_t>(1, budget / per_vox);
     // submconv has 27 gathers/matmuls; the output tensor alone is not a useful estimate of
     // its real Vulkan working set. Keep each streamed conv graph comfortably below the
-    // multi-GB allocations seen on 16 GB cards.
-    static constexpr int64_t kMaxC2SStreamVoxels = 65536;
+    // multi-GB allocations seen on 16 GB cards unless overridden via TRELLIS_C2S_MAX_VOX.
+    int64_t kMaxC2SStreamVoxels = 65536;
+    if (const char* e = getenv("TRELLIS_C2S_MAX_VOX")) {
+        const int64_t v = atoll(e);
+        if (v >= 1024) kMaxC2SStreamVoxels = std::min<int64_t>(v, kMulMatRowChunk);
+    }
     if (chunk > kMaxC2SStreamVoxels) chunk = kMaxC2SStreamVoxels;
     if (chunk > N) chunk = N;
 
@@ -824,15 +850,32 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
 
         // Skip path on host: channel2spatial(raw x) followed by repeat_interleave(R).
         // gidx[m] is the selected column in reshape(raw_x, [K, 8N]).
-        for (int j = 0; j < nr2; ++j) {
-            const int64_t mm = m0 + j;
-            const int32_t src_col = gidx[(size_t)mm];
-            for (int k = 0; k < K; ++k) {
-                const float sv = feats_in[(size_t)K * src_col + k];
-                const int c0 = k * R;
-                for (int r = 0; r < R; ++r)
-                    ov[(size_t)Cout * j + c0 + r] += sv;
+        const int hw = (int)std::max(1u, std::min(std::thread::hardware_concurrency(), 64u));
+        const int snt = (nr2 < 8192) ? 1 : std::min(hw, nr2);
+        auto add_skip = [&](int j0, int j1) {
+            for (int j = j0; j < j1; ++j) {
+                const int64_t mm = m0 + j;
+                const int32_t src_col = gidx[(size_t)mm];
+                for (int k = 0; k < K; ++k) {
+                    const float sv = feats_in[(size_t)K * src_col + k];
+                    const int c0 = k * R;
+                    for (int r = 0; r < R; ++r)
+                        ov[(size_t)Cout * j + c0 + r] += sv;
+                }
             }
+        };
+        if (snt == 1) {
+            add_skip(0, nr2);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t)snt);
+            const int sch = (nr2 + snt - 1) / snt;
+            for (int t = 0; t < snt; ++t) {
+                const int j0 = t * sch, j1 = std::min(nr2, j0 + sch);
+                if (j0 >= j1) break;
+                pool.emplace_back(add_skip, j0, j1);
+            }
+            for (auto& th : pool) th.join();
         }
         std::copy(ov.begin(), ov.end(), outv.begin() + (size_t)Cout * m0);
     }

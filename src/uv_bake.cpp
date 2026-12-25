@@ -231,9 +231,16 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
                       cy = (int64_t)std::floor(p[1] / step),
                       cz = (int64_t)std::floor(p[2] / step);
         int found = -1;
+        // Check the vertex's own cell first (where near-duplicates almost always live),
+        // then the 26 surrounding cells. Matches the exact search coverage deterministically.
+        for (int32_t c = cells.find(ckey(cx, cy, cz)); c >= 0; c = next_v[(size_t)c]) {
+            const float ex = nv[3*c]-p[0], ey = nv[3*c+1]-p[1], ez = nv[3*c+2]-p[2];
+            if (ex*ex + ey*ey + ez*ez <= eps2) { found = c; break; }
+        }
         for (int dz = -1; dz <= 1 && found < 0; ++dz)
         for (int dy = -1; dy <= 1 && found < 0; ++dy)
         for (int dx = -1; dx <= 1 && found < 0; ++dx) {
+            if (dx == 0 && dy == 0 && dz == 0) continue;
             for (int32_t c = cells.find(ckey(cx+dx, cy+dy, cz+dz)); c >= 0; c = next_v[(size_t)c]) {
                 const float ex = nv[3*c]-p[0], ey = nv[3*c+1]-p[1], ez = nv[3*c+2]-p[2];
                 if (ex*ex + ey*ey + ez*ez <= eps2) { found = c; break; }
@@ -323,14 +330,24 @@ void clean_mesh(int V, std::vector<int32_t>& faces) {
     }
     const int F = (int)(faces.size() / 3);
     if (F == 0) return;
-    // 2. undirected edge -> up to two incident faces (cnt still counts further ones)
-    struct EdgeFaces { int f0 = -1, f1 = -1, cnt = 0; };
+    // 2. undirected edge -> up to two incident faces, packed into 8 bytes (16 B/slot in EdgeTable,
+    //    saving ~2 GB at 1024^3 vs the old 24 B/slot struct). Supports up to 2^30 - 1 faces.
+    struct EdgeFaces {
+        uint32_t f0 = 0;
+        uint32_t f1_cnt = 0;   // bits 0..29 = f1, bits 30..31 = clamped count (0, 1, 2, 3+)
+        uint32_t cnt() const { return f1_cnt >> 30; }
+        uint32_t f1()  const { return f1_cnt & 0x3FFFFFFFu; }
+        void add(uint32_t f) {
+            const uint32_t c = cnt();
+            if (c == 0) { f0 = f; f1_cnt = 1u << 30; }
+            else if (c == 1) { f1_cnt = (f & 0x3FFFFFFFu) | (2u << 30); }
+            else { f1_cnt = (f1_cnt & 0x3FFFFFFFu) | (3u << 30); }
+        }
+    };
     EdgeTable<EdgeFaces> edges(F);
     for (int f = 0; f < F; ++f) {
         for (int j = 0; j < 3; ++j) {
-            EdgeFaces& e = edges.find_or_insert(undirected_edge_key(faces[3*f+j], faces[3*f+(j+1)%3])).value;
-            if (e.cnt == 0) e.f0 = f; else if (e.cnt == 1) e.f1 = f;
-            ++e.cnt;
+            edges.find_or_insert(undirected_edge_key(faces[3*f+j], faces[3*f+(j+1)%3])).value.add((uint32_t)f);
         }
     }
     // 3. BFS flood; flip faces to a consistent winding across manifold (exactly-2-face) edges.
@@ -348,8 +365,8 @@ void clean_mesh(int V, std::vector<int32_t>& faces) {
                 int a = v[j], b = v[(j+1)%3];
                 // every edge of every face was inserted above, so this only looks up
                 const EdgeFaces& e = edges.find_or_insert(undirected_edge_key(a, b)).value;
-                if (e.cnt != 2) continue;
-                const int g = e.f0 == f ? e.f1 : e.f0;
+                if (e.cnt() != 2) continue;
+                const int g = (int)e.f0 == f ? (int)e.f1() : (int)e.f0;
                 if (vis[g]) continue;
                 bool same = false;   // g traverses this edge the SAME way as f's corrected winding?
                 for (int k = 0; k < 3; ++k)
@@ -470,17 +487,17 @@ int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces
     auto find = [&](int x) { while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; } return x; };
     auto uni  = [&](int a, int b) { int ra = find(a), rb = find(b); if (ra != rb) par[ra] = rb; };
     for (size_t f = 0; f < F; ++f) { uni(faces[3*f], faces[3*f+1]); uni(faces[3*f+1], faces[3*f+2]); }
-    std::unordered_map<int,int> fc;
-    for (size_t f = 0; f < F; ++f) fc[find(faces[3*f])]++;
+    std::vector<int> fc((size_t)V, 0);
+    for (size_t f = 0; f < F; ++f) fc[(size_t)find(faces[3*f])]++;
     int maxfc = 0;
-    for (auto& kv : fc) maxfc = std::max(maxfc, kv.second);
+    for (int c : fc) if (c > maxfc) maxfc = c;
     const int thresh = (int)(frac * maxfc);
     int dropped = 0;
-    for (auto& kv : fc) if (kv.second < thresh) ++dropped;
+    for (int c : fc) if (c > 0 && c < thresh) ++dropped;
     if (dropped == 0) return 0;
     std::vector<int32_t> kf; kf.reserve(faces.size());
     for (size_t f = 0; f < F; ++f)
-        if (fc[find(faces[3*f])] >= thresh)
+        if (fc[(size_t)find(faces[3*f])] >= thresh)
             for (int k = 0; k < 3; ++k) kf.push_back(faces[3*f + k]);
     std::vector<int> remap((size_t)V, -1);
     std::vector<float> nv; nv.reserve(verts.size());
@@ -628,32 +645,46 @@ int fill_small_holes(std::vector<int32_t>& faces, int max_loop) {
 
     auto collect_boundary = [&](const char* pass) {
         const size_t F = faces.size() / 3;
-        struct Use { int count = 0; uint64_t directed = 0; };
-        std::unordered_map<uint64_t, Use> euse;
-        // This is the same asymptotic map as fill_holes(), which already runs
-        // successfully on the decoded mesh before texture generation.  Do not
-        // over-reserve 6*F buckets like the previous fill_small_holes path.
-        euse.reserve(F * 3);
-        for (size_t f = 0; f < F; ++f) {
-            for (int j = 0; j < 3; ++j) {
-                const int a = faces[3*f+j], b = faces[3*f+(j+1)%3];
-                auto& e = euse[ukey(a, b)];
-                ++e.count;
-                if (e.count == 1) e.directed = dkey(a, b);
-            }
-        }
         std::vector<uint64_t> boundary;
-        // Boundary edges are normally tiny compared with all triangle edges;
-        // avoid a giant speculative reserve and let this vector grow naturally.
-        for (const auto& kv : euse)
-            if (kv.second.count == 1) boundary.push_back(kv.second.directed);
+        if (F * 3 < (size_t)UINT32_MAX) {
+            // Compact 16 B/slot open-addressing table (zero per-edge heap allocations).
+            // Stores the first directed half-edge index (f*3+j) to recover orientation on count==1.
+            struct UseCompact { uint32_t count = 0; uint32_t edge_id = 0; };
+            EdgeTable<UseCompact> euse(F);
+            for (size_t f = 0; f < F; ++f) {
+                const int32_t* tri = &faces[3*f];
+                for (int j = 0; j < 3; ++j) {
+                    const int a = tri[j], b = tri[(j + 1) % 3];
+                    UseCompact& e = euse.find_or_insert(ukey(a, b)).value;
+                    if (++e.count == 1) e.edge_id = (uint32_t)(f * 3 + (size_t)j);
+                }
+            }
+            for (const auto& slot : euse) {
+                if (!EdgeTable<UseCompact>::occupied(slot) || slot.value.count != 1) continue;
+                const size_t f = slot.value.edge_id / 3;
+                const size_t j = slot.value.edge_id % 3;
+                boundary.push_back(dkey(faces[3*f + j], faces[3*f + (j + 1) % 3]));
+            }
+        } else {
+            struct Use { int count = 0; uint64_t directed = 0; };
+            std::unordered_map<uint64_t, Use> euse;
+            euse.reserve(F * 3);
+            for (size_t f = 0; f < F; ++f) {
+                for (int j = 0; j < 3; ++j) {
+                    const int a = faces[3*f+j], b = faces[3*f+(j+1)%3];
+                    auto& e = euse[ukey(a, b)];
+                    ++e.count;
+                    if (e.count == 1) e.directed = dkey(a, b);
+                }
+            }
+            for (const auto& kv : euse)
+                if (kv.second.count == 1) boundary.push_back(kv.second.directed);
+        }
         if (F >= 1000000) {
             printf("  [fill-holes-stream] %s F=%zu boundary=%zu (single edge map)\n",
                    pass, F, boundary.size());
             fflush(stdout);
         }
-        // Force release before allocating the small successor/adjacency maps.
-        decltype(euse)().swap(euse);
         return boundary;
     };
 
