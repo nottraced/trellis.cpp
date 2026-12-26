@@ -1040,7 +1040,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     const bool reuse = !cfg.load_shape.empty();
     if (reuse || !cfg.save_shape.empty()) {
         const bool ok_1024 = cfg.cascade && cfg.hr_res == 1024 && cfg.tex_res == 1024;
-        const bool ok_512  = !cfg.cascade && (cfg.tex_res == 0 || cfg.tex_res == 512);
+        const bool ok_512  = !cfg.cascade && (cfg.tex_res <= 0 || cfg.tex_res == 512);
         if (cfg.family != trellis::ModelFamily::Trellis || cfg.direct3d || !cfg.texture ||
             !cfg.refine_mesh.empty() || !cfg.texture_mesh.empty() || cfg.bg_only ||
             (!ok_1024 && !ok_512) || (reuse && !cfg.save_shape.empty()))
