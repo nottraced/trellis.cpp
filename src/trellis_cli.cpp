@@ -83,28 +83,12 @@ static int stride_env(const char* key, int fallback) {
     return fallback;
 }
 
-static float interval_env(const char* key, float fallback) {
-    const char* value = std::getenv(key);
-    if (!value) return fallback;
-    char* end = nullptr;
-    const float t = std::strtof(value, &end);
-    if (end != value && !*end && t >= 0 && t <= 1) return t;
-    fprintf(stderr, "[flow] ignoring invalid %s=%s\n", key, value);
-    return fallback;
-}
-
 static void configure_sampler(trellis::SamplerParams& sp, const char* stage) {
-    const char* skip = std::getenv((std::string("TRELLIS_") + stage + "_SKIP").c_str());
-    if (!skip) skip = std::getenv("TRELLIS_FLOW_SKIP");
-    if (skip) sp.skip_schedule = skip;
+    if (!std::strcmp(stage, "TEX")) {
+        if (const char* skip = std::getenv("TRELLIS_TEX_SKIP")) sp.skip_schedule = skip;
+    }
     if (const char* mode = std::getenv("TRELLIS_FLOW_EXTRAP"); mode && !std::strcmp(mode, "hold"))
         sp.extrap_mode = trellis::ExtrapMode::Hold;
-    sp.neg_stride = stride_env("TRELLIS_CFG_NEG_STRIDE", 1);
-    if (!std::strcmp(stage, "SS")) {
-        sp.neg_stride = stride_env("TRELLIS_SS_NEG_STRIDE", env_on("TRELLIS_SS_NEG_CACHE") ? 2 : sp.neg_stride);
-        sp.gi0 = interval_env("TRELLIS_SS_GI0", sp.gi0);
-        sp.gi1 = interval_env("TRELLIS_SS_GI1", sp.gi1);
-    }
     sp.mv_stride = stride_env("TRELLIS_MV_STRIDE", env_on("TRELLIS_MV_ALT") ? 2 : 1);
     if (const char* mode = std::getenv("TRELLIS_MV_SKIP_MODE")) sp.mv_renorm = !std::strcmp(mode, "renorm");
 }

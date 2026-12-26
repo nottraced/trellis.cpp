@@ -28,7 +28,6 @@ struct SamplerParams {
     float sigma_min         = 1e-5f;
     std::string skip_schedule;  // comma-separated zero-based indices, or "every2"
     ExtrapMode extrap_mode  = ExtrapMode::Linear;
-    int neg_stride          = 1;
     int mv_stride           = 1;
     bool mv_renorm          = false;
 };

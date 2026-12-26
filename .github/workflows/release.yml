@@ -68,7 +68,7 @@ jobs:
           $global:LASTEXITCODE = 0
 
   build-rocm-gfx1031:
-    if: github.event_name == 'workflow_dispatch' && inputs.build_rocm_gfx1031 == true
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.build_rocm_gfx1031 == true)
     name: windows · rocm-gfx1031
     runs-on: windows-2022
     steps:
@@ -91,21 +91,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Verified live index containing gfx1031 (RX 6700 XT) on ROCm 7.x ABI (amdhip64_7.dll).
-          # Prefer latest 7.x (e.g. therock-dist-windows-gfx103X-all-7.15.0a20260728.tar.gz, ~2.1 GiB)
-          # instead of bleeding-edge 10.x.
+          # Pinned to the verified ROCm 7.15 nightly for gfx1031 (RX 6700 XT, amdhip64_7.dll ABI).
+          # Update intentionally after verifying on hardware.
           base="https://rocm.nightlies.amd.com/tarball-multi-arch"
-          prefix="therock-dist-windows-gfx103X-all-7."
-          files=$(curl -fsSL "$base/" | tr '\n' ' ' | grep -oP 'const files = \K\[.*?\](?=\s*;)')
-          latest=$(echo "$files" | jq -r --arg p "$prefix" \
-            '[.[]|select(.name|startswith($p))|select(.name|test("[0-9]{8}\\.tar\\.gz$"))]|sort_by(.name|capture("(?<d>[0-9]{8})\\.tar\\.gz$").d)|last|.name // empty')
-          if [ -z "$latest" ]; then
-            echo "ERROR: no ROCm 7.x gfx103X tarball found at $base"
-            exit 1
-          fi
-          echo "TheRock tarball: $base/$latest"
+          pinned="therock-dist-windows-gfx103X-all-7.15.0a20260728.tar.gz"
+          echo "TheRock tarball: $base/$pinned"
           mkdir -p rocm
-          curl -fsSL "$base/$latest" | tar -xzf - -C rocm --strip-components=1
+          curl -fsSL "$base/$pinned" | tar -xzf - -C rocm --strip-components=1
           HIP=$(cygpath -m "$PWD/rocm")
           {
             echo "ROCM_PATH=$HIP"
@@ -157,9 +149,9 @@ jobs:
           cp "$BIN_DIR/trellis-cli.exe" dist-rocm/
           if [ -f "$BIN_DIR/post-replay.exe" ]; then cp "$BIN_DIR/post-replay.exe" dist-rocm/; fi
           cp "$BIN_DIR"/*.dll dist-rocm/ 2>/dev/null || true
-          if [ "${{ inputs.bundle_rocm_runtime }}" = "true" ]; then
+          if [ "${{ github.event_name }}" = "release" ] || [ "${{ inputs.bundle_rocm_runtime }}" = "true" ]; then
             echo "Bundling ROCm runtime DLLs + gfx1031 rocblas/kpack..."
-            for pat in 'amdhip64*.dll' 'hipblas*.dll' 'libhipblaslt*.dll' 'libtensilelite-host*.dll' 'amd_comgr*.dll' 'rocblas*.dll'; do
+            for pat in 'amdhip64*.dll' 'hipblas*.dll' 'libhipblaslt*.dll' 'libtensilelite-host*.dll' 'amd_comgr*.dll' 'rocblas*.dll' 'rocsolver*.dll' 'rocm_kpack*.dll' 'origami*.dll'; do
               find rocm/bin -maxdepth 1 -iname "$pat" -exec cp {} dist-rocm/ \; 2>/dev/null || true
             done
             if [ -d rocm/bin/rocblas/library ]; then
@@ -187,12 +179,13 @@ jobs:
           if-no-files-found: error
 
       - name: Upload to release
-        if: inputs.release_tag != ''
+        if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release upload "${{ inputs.release_tag }}" "$ASSET" --clobber --repo "${{ github.repository }}"
+          TAG="${{ inputs.release_tag || github.event.release.tag_name }}"
+          gh release upload "$TAG" "$ASSET" --clobber --repo "${{ github.repository }}"
 
   build:
     if: github.event_name != 'workflow_dispatch' || (inputs.verify_windows_retopo != true && inputs.build_rocm_gfx1031 != true)
@@ -365,7 +358,7 @@ jobs:
           # (trellis.cpp's own deform_conv_cpu.cpp no longer uses OpenMP
           # either -- see CMakeLists.txt / src/deform_conv_cpu.cpp.)
           if [ "${{ matrix.os }}" = "windows" ]; then
-            FLAGS="$FLAGS -DGGML_OPENMP=OFF"
+            FLAGS="$FLAGS -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF"
           fi
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release $FLAGS ${SPIRV_HEADERS_ROOT:+-DCMAKE_PREFIX_PATH=$SPIRV_HEADERS_ROOT}
           # Ship the resident HTTP server, one-shot CLI (issue #15), and post-replay.

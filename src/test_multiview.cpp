@@ -224,19 +224,18 @@ static void test_flow_schedules() {
     CHECK((trace[2][0] - trace[3][0]) * 8 == 1.875f, "hold uses the last computed velocity");
 
     sp.guidance_strength = 2;
-    sp.neg_stride = 2;
     sp.gi0 = 0;
     sp.skip_schedule = "3,5";
     run();
-    CHECK(pos == 6 && neg == 4, "six computed guided steps need four negatives");
+    CHECK(pos == 6 && neg == 6, "six computed guided steps need six negatives");
     sp.guidance_strength = 0;
     run();
-    CHECK(pos == 0 && neg == 4, "negative-only steps");
+    CHECK(pos == 0 && neg == 6, "negative-only steps");
     sp.guidance_strength = 2;
     sp.skip_schedule.clear();
     sp.gi0 = 0.6f;
     run();
-    CHECK(pos == 8 && neg == 3, "refresh at guidance interval end");
+    CHECK(pos == 8 && neg == 4, "guidance interval negatives");
 
     const float weights[] = {0.25f, 0, 0.75f, 1};
     MultiViewCond mv{{&a, &b}, &negative, weights, 2};
@@ -246,7 +245,7 @@ static void test_flow_schedules() {
         sp.mv_renorm = renorm;
         pos = neg = 0;
         auto y = sample_flow_mv(fwd, {0, 0}, mv, sp);
-        CHECK(pos == 12 && neg == 5 && std::isfinite(y[1]), "alternating views with shared negatives");
+        CHECK(pos == 12 && neg == 8 && std::isfinite(y[1]), "alternating views with shared negatives");
         sp.guidance_strength = 1;
         trace.clear();
         sample_flow_mv(fwd, {0, 0}, mv, sp, &trace);
@@ -257,7 +256,7 @@ static void test_flow_schedules() {
     sp.skip_schedule = "every2";
     pos = neg = 0;
     sample_flow_mv(fwd, {0, 0}, mv, sp);
-    CHECK(pos == 10 && neg == 4, "skipping must bypass all views and the shared negative");
+    CHECK(pos == 10 && neg == 6, "skipping must bypass all views and the shared negative");
 }
 
 // ---------------------------------------------------------------- T3

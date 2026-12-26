@@ -394,7 +394,7 @@ static std::vector<bool> parse_skip_schedule(const SamplerParams& sp) {
 
 // The Euler loop shared by the single- and multi-view samplers: timestep schedule, guidance
 // interval, safety net, progress, trace. `velocity` fills `pred` for one step.
-using StepVelocity = std::function<void(int i, bool refresh_neg, const std::vector<float>& sample, float t, float gs,
+using StepVelocity = std::function<void(int i, const std::vector<float>& sample, float t, float gs,
                                         std::vector<float>& pred, int& n_fwd)>;
 static std::vector<float> euler_loop(std::vector<float> sample, const SamplerParams& sp,
                                      std::vector<std::vector<float>>* trace, int n_views,
@@ -409,7 +409,6 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
     const int skipped = (int)std::count(skip.begin(), skip.end(), true);
     std::vector<float> pred(Nst), v1, v2;
     float t1 = 0, t2 = 0;
-    int guided = 0;
     auto guidance = [&](int i) {
         return sp.gi0 <= ts[i] && ts[i] <= sp.gi1 ? sp.guidance_strength : 1.0f;
     };
@@ -449,16 +448,7 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
                 for (size_t k = 0; k < Nst; ++k) pred[k] += (v1[k] - v2[k]) * ratio;
             }
         } else {
-            // Count computed guided steps only. Refresh at the last usable point
-            // of the guidance interval even if the remaining guided steps are skipped.
-            bool refresh = true;
-            if (gs != 1.0f && sp.neg_stride > 1) {
-                int next = i + 1;
-                while (next < sp.steps && skip[next]) ++next;
-                refresh = guided % sp.neg_stride == 0 || next == sp.steps || guidance(next) == 1.0f;
-                ++guided;
-            }
-            velocity(i, refresh, sample, t, gs, pred, n_fwd);
+            velocity(i, sample, t, gs, pred, n_fwd);
         }
         // Safety net: never integrate a non-finite velocity (one poisoned tap would spread to the
         // whole latent on the next attention). A no-op when everything is finite.
@@ -488,12 +478,9 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
 std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
                                const FlowCond& cond, const FlowCond& neg_cond, const SamplerParams& sp,
                                std::vector<std::vector<float>>* trace) {
-    std::vector<float> neg;
     return euler_loop(std::move(sample), sp, trace, 1,
-        [&](int, bool refresh, const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
-            const bool reuse = !refresh && neg.size() == x.size();
-            guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, reuse ? &neg : nullptr, pred,
-                            sp.neg_stride > 1 ? &neg : nullptr, n_fwd);
+        [&](int, const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
+            guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, nullptr, pred, nullptr, n_fwd);
         });
 }
 
@@ -515,10 +502,10 @@ std::vector<float> sample_flow_mv(const FlowFwd& fwd, std::vector<float> sample,
     std::vector<std::vector<float>> last(reuse ? V : 0);
     std::vector<float> scratch, neg, mass;
     return euler_loop(std::move(sample), sp, trace, V,
-        [&](int i, bool refresh, const std::vector<float>& x, float t, float gs, std::vector<float>& acc, int& n_fwd) {
+        [&](int i, const std::vector<float>& x, float t, float gs, std::vector<float>& acc, int& n_fwd) {
             // One shared negative, including for gs=0 where no positive is evaluated.
             const bool need_neg = gs != 1.0f;
-            if (need_neg && (refresh || neg.size() != x.size())) {
+            if (need_neg) {
                 neg = fwd(x, 1000.0f * t, mv.neg);
                 ++n_fwd;
             }
