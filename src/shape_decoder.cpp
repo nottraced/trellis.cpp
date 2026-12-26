@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
+#include <cstdio>
 #include <string>
 #include <stdexcept>
 #include <utility>
@@ -71,7 +73,9 @@ static std::vector<float> linear_rows(const Model& m, const std::vector<float>& 
         ggml_context* c = mkctx();
         T* gh = ggml_new_tensor_2d(c, GGML_TYPE_F32, Cin, n); ggml_set_input(gh);
         T* x = pre_norm ? ggml_norm(c, gh, 1e-5f) : gh;
-        x = ggml_add(c, ggml_mul_mat(c, m.get(prefix + ".weight"), x), m.get(prefix + ".bias"));
+        x = ggml_mul_mat(c, m.get(prefix + ".weight"), x);
+        if (Cout == 7 && prefix == "output_layer") request_shape_head_precision(x);
+        x = ggml_add(c, x, m.get(prefix + ".bias"));
         std::vector<float> r = run1(m, c, x, { {gh, in.data() + (size_t)Cin * r0} });
         std::copy(r.begin(), r.end(), out.begin() + (size_t)Cout * r0);
         ggml_free(c);
@@ -163,6 +167,19 @@ ShapeOut shape_decode(const Model& m, const std::vector<float>& latent,
                       const std::vector<std::array<int,3>>& coords0, int resolution) {
     ShapeOut so; so.coords = coords0; so.res = resolution;
     so.feats7 = decode_unet(m, latent, 7, so.coords, nullptr, &so.subs);
+    if (std::getenv("TRELLIS_DBG_SUBDIV")) {
+        size_t active = 0, near_zero = 0, nonfinite = 0;
+        for (size_t i = 0; i < so.coords.size(); ++i) {
+            for (int a = 3; a < 6; ++a) {
+                const float x = so.feats7[7*i + a];
+                active += x > 0.f;
+                near_zero += std::abs(x) <= 1e-3f;
+                nonfinite += !std::isfinite(x);
+            }
+        }
+        fprintf(stderr, "[intersection] positive=%zu/%zu near_zero=%zu nonfinite=%zu\n",
+                active, 3 * so.coords.size(), near_zero, nonfinite);
+    }
     return so;
 }
 

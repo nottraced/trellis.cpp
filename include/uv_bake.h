@@ -1,5 +1,6 @@
 // UV unwrap (xatlas) + bake voxel-volume PBR into texture images.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <vector>
@@ -35,8 +36,17 @@ struct NormalSource {
     bool ok() const { return bvh && verts && faces; }
 };
 
+// O-Voxel to_glb clips after grid_sample. Preserve out-of-range predictions
+// until u8 conversion when comparing that path with the legacy voxel clamp.
+inline void decode_pbr_range(std::vector<float>& values, bool late_clamp) {
+    for (float& x : values) {
+        x = x * 0.5f + 0.5f;
+        if (!late_clamp) x = std::clamp(x, 0.f, 1.f);
+    }
+}
+
 // Sparse per-voxel PBR field at grid resolution `res` (mesh space [-0.5,0.5]^3;
-// voxel i covers [i/res-0.5, (i+1)/res-0.5)). feats layout [N*6] in [0,1]:
+// voxel i covers [i/res-0.5, (i+1)/res-0.5)). feats layout [N*6] nominally in [0,1]:
 // base RGB, metallic, roughness, alpha. Matches the reference bake, which
 // trilinearly samples this volume per texel (texturing.py grid_sample_3d)
 // instead of interpolating decimation-averaged per-vertex colors. When `snap`
@@ -52,6 +62,7 @@ struct VoxelPbr {
     // (avoids pulling PBR values from the opposite side of thin walls/straps).
     const float*   snap_verts = nullptr;
     const int32_t* snap_faces = nullptr;
+    bool project_first = false;  // O-Voxel queries the surface even on a direct hit
     bool ok() const { return coords && feats && res > 0 && !coords->empty(); }
 };
 

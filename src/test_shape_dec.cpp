@@ -39,16 +39,33 @@ int main(int argc, char** argv) {
     auto key = [](int x,int y,int z){ return ((uint64_t)(uint32_t)x<<40)|((uint64_t)(uint32_t)y<<20)|(uint32_t)z; };
     std::unordered_map<uint64_t,int> rm;
     for (int i = 0; i < M; ++i) rm[key((int)cf.data[i*3],(int)cf.data[i*3+1],(int)cf.data[i*3+2])] = i;
-    int matched = 0; double maxd = 0, gmax = 0, sumd = 0; long cnt = 0;
+    int matched = 0;
+    double maxd = 0, gmax = 0, sumd = 0, squared = 0, energy = 0, predicted = 0, dot = 0;
+    int64_t cnt = 0;
     for (int i = 0; i < Mm; ++i) {
         auto it = rm.find(key(so.coords[i][0], so.coords[i][1], so.coords[i][2]));
         if (it == rm.end()) continue;
         matched++; int j = it->second;
         for (int ch = 0; ch < 7; ++ch) {
-            double d = std::fabs((double)so.feats7[ch + 7*i] - o7.data[(size_t)j*7 + ch]);
-            maxd = std::max(maxd, d); gmax = std::max(gmax, std::fabs((double)o7.data[(size_t)j*7+ch])); sumd += d; cnt++;
+            const double a = so.feats7[ch + 7*i], b = o7.data[(size_t)j*7 + ch];
+            if (!std::isfinite(a) || !std::isfinite(b)) {
+                fprintf(stderr, "Non-finite matched feature at row %d, channel %d\n", i, ch);
+                m.free();
+                return 1;
+            }
+            const double d = std::fabs(a - b);
+            squared += d*d; energy += b*b; predicted += a*a; dot += a*b;
+            maxd = std::max(maxd, d); gmax = std::max(gmax, std::fabs(b)); sumd += d; cnt++;
         }
     }
+    if (!matched || !energy || !predicted) {
+        fprintf(stderr, "No common voxels or zero feature energy\n");
+        m.free();
+        return 1;
+    }
+    printf("voxel IoU=%.7f matched RMSE=%.6g cosine=%.9f SNR=%.3f dB\n",
+           double(matched) / (double(M) + Mm - matched), std::sqrt(squared/cnt),
+           dot/std::sqrt(energy*predicted), squared ? 10*std::log10(energy/squared) : INFINITY);
     double overlap = 100.0 * matched / std::max(M, Mm);
     printf("coord overlap=%.2f%% (matched %d)  feats7 rel=%.4e mean|d|=%.4e  %s\n",
            overlap, matched, maxd/gmax, sumd/cnt, (overlap > 90 && maxd/gmax < 8e-2) ? "OK" : "**");

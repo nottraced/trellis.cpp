@@ -206,6 +206,16 @@ static void test_flow_schedules() {
         pos = neg = 0;
         return sample_flow(fwd, {0}, &a, &negative, sp)[0];
     };
+    // From Microsoft's np.linspace(1,0,13) with rescale_t=3 and inclusive [0.6,1].
+    sp.rescale_t = 3;
+    sp.guidance_strength = 7.5f;
+    run();
+    CHECK(pos == 12 && neg == 9, "shape CFG lost the t=0.6 step: %d negatives", neg);
+    sp.legacy_schedule = true;
+    run();
+    CHECK(pos == 12 && neg == 8, "legacy shape schedule: %d negatives", neg);
+    sp = SamplerParams{};
+    sp.guidance_strength = 1;
     const float ref = run();
     sp.skip_schedule = "every2";
     CHECK(std::fabs(run() - ref) < 1e-6f && pos == 8, "linear extrapolation of affine velocity");
@@ -309,6 +319,8 @@ static void test_cli() {
                      "--dense-uv", "--save-shape", "a.shape", "--tex-res", "1024"}, p) &&
               p.seed == UINT32_MAX && p.tex_seed == 0 && p.reference_crop && p.dense_uv &&
               p.save_shape == "a.shape", "independent texture seed and quality options");
+        CHECK(parse({"--fa-f16-kv", "--project-pbr", "--late-pbr-clamp"}, p) &&
+              p.fa_fast == 2 && p.project_pbr && p.late_pbr_clamp, "parity flags");
         CHECK(!parse({"--tex-seed", "-1"}, p) && !parse({"--seed", "4294967296"}, p),
               "reject invalid seeds");
         CHECK(parse({}, p) && p.tex_seed == -1 && !p.reference_crop && !p.dense_uv,

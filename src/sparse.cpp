@@ -602,8 +602,9 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                 GraphRun gr1(m);
                 ggml_context* c = gr1.c;
                 T* gf = ggml_new_tensor_2d(c, GGML_TYPE_F32, Cin, nr); ggml_set_input(gf);
-                T* sd = ggml_add(c, ggml_mul_mat(c, m.get(prefix + ".to_subdiv.weight"), gf),
-                                 m.get(prefix + ".to_subdiv.bias"));
+                T* sd = ggml_mul_mat(c, m.get(prefix + ".to_subdiv.weight"), gf);
+                request_shape_head_precision(sd);
+                sd = ggml_add(c, sd, m.get(prefix + ".to_subdiv.bias"));
                 std::vector<float> sv = gr1.run(sd, { {gf, feats_in.data() + (size_t)Cin * r0} });
                 std::copy(sv.begin(), sv.end(), out.begin() + (size_t)8 * r0);
             }
@@ -627,11 +628,16 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         }
         if (getenv("TRELLIS_DBG_SUBDIV")) {
             size_t pos = 0; double smin = 0, smax = 0; bool first = true;
-            for (float x : subdiv) { if (x > 0.0f) pos++; if (first) { smin = smax = x; first = false; }
+            size_t near_zero = 0, nonfinite = 0;
+            for (float x : subdiv) {
+                if (!std::isfinite(x)) { ++nonfinite; continue; }
+                if (std::abs(x) <= 1e-3f) ++near_zero;
+                if (x > 0.0f) pos++;
+                if (first) { smin = smax = x; first = false; }
                 else { if (x < smin) smin = x; if (x > smax) smax = x; } }
-            fprintf(stderr, "      [c2s] %-26s N=%d  subdiv>0: %zu/%zu (%.2f%%)  logit[min=%.3f max=%.3f]\n",
+            fprintf(stderr, "      [c2s] %-26s N=%d  subdiv>0: %zu/%zu (%.2f%%)  logit[min=%.3f max=%.3f] near_zero=%zu nonfinite=%zu\n",
                     prefix.c_str(), N, pos, subdiv.size(),
-                    subdiv.empty() ? 0.0 : 100.0 * pos / subdiv.size(), smin, smax);
+                    subdiv.empty() ? 0.0 : 100.0 * pos / subdiv.size(), smin, smax, near_zero, nonfinite);
         }
     }
 

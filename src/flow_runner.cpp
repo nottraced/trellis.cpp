@@ -402,8 +402,16 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
     const size_t Nst = sample.size();
     std::vector<float> ts(sp.steps + 1);
     for (int i = 0; i <= sp.steps; ++i) {
-        float t = 1.0f - (float)i / sp.steps;
-        ts[i] = sp.rescale_t * t / (1.0f + (sp.rescale_t - 1.0f) * t);
+        if (sp.legacy_schedule) {
+            float t = 1.0f - (float)i / sp.steps;
+            ts[i] = sp.rescale_t * t / (1.0f + (sp.rescale_t - 1.0f) * t);
+        } else {
+            // Match np.linspace + time shift before rounding to the model's float.
+            // At i=8/12, r=3, early rounding puts t one ULP below inclusive gi0.
+            const double t = 1.0 - i * (1.0 / sp.steps);
+            const double r = sp.rescale_t;
+            ts[i] = static_cast<float>(r * t / (1.0 + (r - 1.0) * t));
+        }
     }
     const auto skip = parse_skip_schedule(sp);
     const int skipped = (int)std::count(skip.begin(), skip.end(), true);

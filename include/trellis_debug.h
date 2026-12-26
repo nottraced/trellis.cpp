@@ -4,9 +4,17 @@
 #include "ggml-backend.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <string>
 
 namespace trellis {
+
+// Limit the higher precision request to shape logits that control topology.
+// The backend still decides how to implement the matrix product.
+inline void request_shape_head_precision(ggml_tensor* product) {
+    const char* mode = std::getenv("TRELLIS_SHAPE_HEADS_F32");
+    if (mode && mode[0] == '1') ggml_prec_set_acc(product, GGML_PREC_F32);
+}
 
 // --verbose / TRELLIS_VERBOSE=1 enables graph timings and progress heartbeats.
 bool verbose();

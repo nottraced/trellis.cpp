@@ -40,6 +40,8 @@ int main(int argc, char** argv) {
     for (int64_t n = 0; n < N; ++n) for (int64_t c = 0; c < Cin; ++c) xt[c + Cin*n] = no.data[n*Cin + c];
 
     trellis::SamplerParams sp;
+    if (const char* legacy = getenv("TRELLIS_LEGACY_SCHEDULE"))
+        sp.legacy_schedule = *legacy && *legacy != '0';
     sp.steps = 12; sp.guidance_strength = GS; sp.guidance_rescale = GR;
     sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 3.0f; sp.sigma_min = 1e-5f;
 
@@ -52,6 +54,7 @@ int main(int argc, char** argv) {
         maxd = std::max(maxd, d); sumd += d; gmax = std::max(gmax, std::fabs((double)gd.data[n*Cin + c]));
     }
     printf("samples: max|d|=%.4e mean|d|=%.4e rel=%.4e  %s\n", maxd, sumd/(N*Cin), maxd/gmax, maxd/gmax < 3e-2 ? "OK" : "**");
+    delete run;
     m.free();
     return 0;
 }

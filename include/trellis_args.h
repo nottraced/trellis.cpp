@@ -11,7 +11,7 @@ namespace trellis {
 // binaries (which don't parse args) keep their historical TRELLIS_* behavior.
 extern bool g_sparse_cast_f32;  // defined in sparse.cpp        (TRELLIS_F32)
 extern bool g_no_fa;            // defined in dit.cpp           (TRELLIS_NOFA)
-extern int  g_fa_fast;          // defined in dit.cpp: -1 auto/env, 0 BF16/F32, 1 F16/fast
+extern int  g_fa_fast;          // defined in dit.cpp: -1 auto/env, 0 BF16/F32, 1 F16/fast, 2 F16/F32
 extern bool g_require_gpu;      // defined in trellis_model.cpp (TRELLIS_REQUIRE_GPU)
 extern int  g_cpu_threads;      // defined in trellis_model.cpp (TRELLIS_THREADS)
 extern std::string g_backend;   // defined in trellis_model.cpp (TRELLIS_BACKEND)
@@ -47,6 +47,8 @@ struct TrellisParams {
     int64_t tex_seed = -1; // -1 continues the shape RNG stream, 0 is a valid independent seed
     bool reference_crop = false;
     bool dense_uv = false;
+    bool project_pbr = false;
+    bool late_pbr_clamp = false;
     std::string save_shape, load_shape; // local CLI only
 
     ModelFamily family = ModelFamily::Trellis;   // --model trellis|pixal3d
@@ -97,7 +99,7 @@ struct TrellisParams {
                                 //   (--normal-map on|off, server "normal_map"; default off)
     bool f32      = false;      // f32 sparse-conv compute
     bool no_fa    = false;      // disable FlashAttention (manual softmax)
-    int  fa_fast  = -1;         // FA precision: -1 auto (fast on HTP), 0 BF16/F32, 1 F16/fast
+    int  fa_fast  = -1;         // FA precision: -1 auto (fast on HTP), 0 BF16/F32, 1 F16/fast, 2 F16/F32
     bool require_gpu = false;   // refuse CPU fallback if no GPU is usable
     float gss = 7.5f;           // sparse-structure guidance strength
     float gsh = 7.5f;           // shape-SLAT guidance strength

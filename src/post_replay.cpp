@@ -5,7 +5,7 @@
 //
 //   post-replay <dump.bin|triangles.obj> <out.glb> [--box-uv] [--faces N] [--atlas T]
 //               [--decim GRID] [--no-weld] [--no-fill] [--no-audit]
-//               [--band N] [--dense-uv] [--normal-map on|off]
+//               [--band N] [--project-pbr] [--dense-uv] [--normal-map on|off]
 //               [--keep-components] [--dump-geometry mesh.obj]
 //               [--quad-match-output mesh.obj | --quad-safe-output mesh.obj]
 //               [--quad-refine-output quads.obj] [--quad-refine-forced ids.txt]
@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
     const char* quad_source_cover_dump = nullptr;
     bool quad_refine_qualified = false;
     bool quad_match_safe = false;
+    bool project_pbr = false;
     bool dense_uv = false, normal_map = false, audit_edges = true;
     bool boxuv = false, do_weld = true, do_fill = true, do_bake = true, do_remesh = true, do_snap = true;
     bool keep_components = false, shape_flips = false, shape_smooth = false;
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--box-uv") boxuv = true;
+        else if (a == "--project-pbr") project_pbr = true;
         else if (a == "--dense-uv") dense_uv = true;
         else if (a == "--no-audit") audit_edges = false;
         else if (a == "--normal-map" && i+1 < argc) {
@@ -171,6 +173,10 @@ int main(int argc, char** argv) {
     }
 
     int V = 0, F = 0, Mv = 0, res = 0;
+    if (project_pbr && !do_snap) {
+        fprintf(stderr, "--project-pbr requires surface queries, incompatible with --no-snap\n");
+        return 2;
+    }
     std::vector<float> verts, pbr6;
     std::vector<int32_t> faces;
     std::vector<std::array<int,3>> coords;
@@ -556,7 +562,7 @@ int main(int argc, char** argv) {
     }
     const auto* nsrc = normal_map ? &source : nullptr;
     VoxelPbr vox{&coords, &pbr6, res, do_snap ? &bvh : nullptr,
-                 do_snap ? verts.data() : nullptr, do_snap ? faces.data() : nullptr};
+                 do_snap ? verts.data() : nullptr, do_snap ? faces.data() : nullptr, project_pbr};
     const std::vector<float> no_vp;
     trellis::BakedMesh bm = boxuv
         ? trellis::uv_box_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc)

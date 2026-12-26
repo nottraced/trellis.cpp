@@ -237,6 +237,8 @@ void print_usage(const char* argv0, bool server) {
         "  -s, --seed N            RNG seed (0/default: random)\n"
         "      --tex-seed N        independent texture RNG (0..4294967295)\n"
         "      --reference-crop    tight TRELLIS.2 alpha crop and Lanczos resize\n"
+        "      --project-pbr       project every texel to the original surface before sampling\n"
+        "      --late-pbr-clamp    clip PBR after interpolation, preserving raw values in dumps\n"
         "      --dense-uv          increase xatlas packing density on 4K+ atlases\n"
         "      --save-shape PATH   save 1024 shape and texture noise (CLI, tex-res 1024)\n"
         "      --load-shape PATH   reuse shape, skip SS/shape flow (CLI, tex-res 1024)\n"
@@ -272,7 +274,7 @@ void print_usage(const char* argv0, bool server) {
         "      --normal-map on|off bake a tangent-space normal map from the dense remeshed\n"
         "                          shell onto the decimated mesh (3rd GLB texture; default off)\n"
         "      --dump-bg           also write the background-removal cutout as <out>_cutout.png\n"
-        "      --dump-tex          also write <out>_base.png / _normal.png (TRELLIS_DUMP_TEX=1)\n"
+        "      --dump-tex          also write <out>_base.png / _mr.png / optional _normal.png (TRELLIS_DUMP_TEX=1)\n"
         "      --dump-post PATH    write the raw decoded mesh + sparse PBR volume to PATH and\n"
         "                          exit (skips remesh/decimate/UV/bake/GLB) -- for external\n"
         "                          post-processing pipelines\n"
@@ -283,6 +285,7 @@ void print_usage(const char* argv0, bool server) {
         "      --retopo-dual-pbr  decode 1024 PBR for quad export with 512 primary PBR\n"
         "      --retopo-workdir DIR   large intermediates (default .codex/retopo/runs)\n"
         "      --f32               f32 sparse-conv compute\n"
+        "      --fa-f16-kv         experimental DiT F16 K/V + F32 accumulation request\n"
         "      --fa-fast           force F16 K/V + fast accumulation (default on HTP)\n"
         "      --fa-f32            use BF16 K/V + F32 accumulation (HTP opt-out)\n"
         "      --no-fa             disable FlashAttention\n"
@@ -406,6 +409,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
             (a == "--save-shape" ? p.save_shape : p.load_shape) = v;
         }
         else if (a == "--reference-crop")       { p.reference_crop = true; }
+        else if (a == "--project-pbr")          { p.project_pbr = true; }
+        else if (a == "--late-pbr-clamp")       { p.late_pbr_clamp = true; }
         else if (a == "--dense-uv")             { p.dense_uv = true; }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
@@ -449,6 +454,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--retopo-dual-pbr")      { p.retopo_dual_pbr=true; }
         else if (a == "--retopo-workdir")       { const char* v=need(a.c_str()); if (!v) return false; p.retopo_workdir=v; }
         else if (a == "--f32")                  { p.f32 = true; }
+        else if (a == "--fa-f16-kv")            { p.fa_fast = 2; }
         else if (a == "--fa-fast")              { p.fa_fast = 1; }
         else if (a == "--fa-f32")               { p.fa_fast = 0; }
         else if (a == "--no-fa")                { p.no_fa = true; }

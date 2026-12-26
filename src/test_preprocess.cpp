@@ -5,7 +5,27 @@
 #include <cmath>
 #include <vector>
 
-int main() {
+int main(int argc, char** argv) {
+    // tools/parity_crop.py provides a losslessly decoded RGBA fixture.
+    if (argc == 4 && std::string(argv[1]) == "--dump-chw") {
+        for (bool ref : {false, true}) {
+            int side = 0;
+            const auto crop = trellis::threshold_cutout(argv[2], side, ref);
+            if (crop.empty()) return 1;
+            const std::string prefix = std::string(argv[3]) + (ref ? "-reference" : "-legacy");
+            std::printf("%s crop side=%d\n", ref ? "reference" : "legacy", side);
+            for (int size : {512, 1024}) {
+                const auto x = trellis::normalize_cutout(crop, side, size, ref);
+                const auto name = prefix + "-" + std::to_string(size) + ".f32";
+                FILE* f = std::fopen(name.c_str(), "wb");
+                if (!f) return 1;
+                const size_t written = std::fwrite(x.data(), sizeof(float), x.size(), f);
+                if (std::fclose(f) || written != size_t(3)*size*size) return 1;
+            }
+        }
+        return 0;
+    }
+    if (argc != 1) return 2;
     constexpr int W = 4;
     constexpr int H = 8;
     const char* path = "trellis-preprocess-test.png";

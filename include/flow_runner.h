@@ -30,6 +30,7 @@ struct SamplerParams {
     ExtrapMode extrap_mode  = ExtrapMode::Linear;
     int mv_stride           = 1;
     bool mv_renorm          = false;
+    bool legacy_schedule    = false;  // A/B: premature float rounding before time rescaling
 };
 
 // One branch of the classifier-free guidance pair. `cond` is the cross-attention context that

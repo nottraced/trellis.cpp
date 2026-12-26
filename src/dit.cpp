@@ -21,7 +21,7 @@ static bool g_cast_f32 = false;   // set per build_dit_dense call
 // Bounds the peak regardless of Lq, which is what made FA necessary in the first place.
 static constexpr int64_t kAttnChunkBytes = 1024ll * 1024 * 1024;
 bool g_no_fa = false;             // --no-fa; set by trellis_run
-int  g_fa_fast = -1;              // auto backend/env; CLI/server may resolve to 0 or 1
+int  g_fa_fast = -1;              // auto backend/env; 0 BF16/F32, 1 F16/default, 2 F16/F32
 
 static std::string ne_str(const T* t) {
     std::string s = "[";
@@ -53,7 +53,8 @@ static T* layernorm(ggml_context* c, T* x, float eps, T* w = nullptr, T* b = nul
     return x;
 }
 
-// MultiHeadRMSNorm: ggml_rms_norm(x) already == F.normalize(x)*sqrt(head_dim); then * gamma.
+// Approximate F.normalize(x)*sqrt(head_dim) with RMSNorm. The epsilon
+// is additive in mean square here, not a lower bound on the L2 norm.
 static T* rms_gamma(ggml_context* c, T* x, T* gamma, float eps) {
     x = ggml_rms_norm(c, x, eps);
     return ggml_mul(c, x, gamma);   // gamma cast to f32 by caller
@@ -159,11 +160,13 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
         // identical sparse voxels and 1.5% decoded-voxel drift. Other backends retain
         // BF16 K/V + F32 accumulation unless explicitly forced. Test binaries that do
         // not enter trellis_run keep the historical TRELLIS_FA_FAST environment switch.
-        const bool fa_fast = g_fa_fast >= 0 ? g_fa_fast != 0
+        const bool fa_fast = g_fa_fast >= 0 ? g_fa_fast == 1
                            : std::getenv("TRELLIS_FA_F32") ? false
                            : std::getenv("TRELLIS_FA_FAST") ? true
                            : model_backend_is_htp(m);
-        const bool kv_f16 = fa_fast;
+        // HIP TILE converts BF16 inputs to half internally. Option 2 bypasses
+        // that round trip while retaining the FP32 accumulator request.
+        const bool kv_f16 = fa_fast || g_fa_fast == 2;
         const int64_t KQ_STRIDE = 256;
         auto prep_kv = [&](T* x) {                              // -> [hd, Lk_pad, nh] BF16/F16
             T* p = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));   // [hd, Lk, nh] F32
@@ -229,7 +232,7 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
                 cmask = (mask && n == Lq) ? mask : build_pad_mask(c, Lk_real, n);
             }
             T* o = ggml_flash_attn_ext(c, qc, kf, vf, cmask, scale, 0.0f, 0.0f); // [hd,nh,n]
-            if (!fa_fast) ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+            if (!fa_fast) ggml_prec_set_acc(o, GGML_PREC_F32);
             o = ggml_scale(c, o, 1.0f / V_SCALE);
             o = ggml_reshape_2d(c, o, d_model, o->ne[2]);          // [d_model,n]
             out_all = out_all ? ggml_concat(c, out_all, o, 1) : o;

@@ -14,6 +14,7 @@ struct VoxSampler {
     const TriBvh* snap;
     const float* snap_verts;
     const int32_t* snap_faces;
+    bool project_first;
     // Mask each coordinate to 20 bits so negative coordinates during neighbor/fallback
     // probes cannot bleed into upper bits (and top 4 bits stay 0, keeping UINT64_MAX free).
     static inline uint64_t key(int x, int y, int z) {
@@ -23,7 +24,7 @@ struct VoxSampler {
     }
     explicit VoxSampler(const VoxelPbr& v)
         : feats(v.feats), res(v.res), snap(v.snap),
-          snap_verts(v.snap_verts), snap_faces(v.snap_faces) {
+          snap_verts(v.snap_verts), snap_faces(v.snap_faces), project_first(v.project_first) {
         map.reserve(v.coords->size());
         for (size_t i = 0; i < v.coords->size(); ++i) {
             const auto& c = (*v.coords)[i];
@@ -72,6 +73,11 @@ struct VoxSampler {
         }
     };
     bool sample(const float p[3], float out[6], const float* normal_hint = nullptr) const {
+        if (project_first && snap) {
+            const TriBvh::Hit hit = snap->closest(p);
+            if (hit.face >= 0 && trilinear(hit.point, out)) return true;
+            // Keep the existing recovery path for holes in the sparse field.
+        }
         if (trilinear(p, out)) return true;
         if (snap) {
             const float max_d = 8.0f / res;

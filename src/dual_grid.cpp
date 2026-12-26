@@ -35,7 +35,7 @@ Mesh dual_grid_to_mesh(const ShapeOut& so) {
     for (int i = 0; i < N; ++i) {
         const int x = so.coords[i][0], y = so.coords[i][1], z = so.coords[i][2];
         for (int a = 0; a < 3; ++a) {
-            if (F7[3 + a + 7*i] <= 0.0f) continue;        // intersected edge?
+            if (!(F7[3 + a + 7*i] > 0.0f)) continue;        // intersected edge?
             int q[4]; bool ok = true;
             for (int k = 0; k < 4; ++k) {
                 auto it = cmap.find(key(x + OFF[a][k][0], y + OFF[a][k][1], z + OFF[a][k][2]));

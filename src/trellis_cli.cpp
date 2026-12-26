@@ -85,6 +85,7 @@ static int stride_env(const char* key, int fallback) {
 }
 
 static void configure_sampler(trellis::SamplerParams& sp, const char* stage) {
+    sp.legacy_schedule = env_on("TRELLIS_LEGACY_SCHEDULE");
     if (!std::strcmp(stage, "TEX")) {
         if (const char* skip = std::getenv("TRELLIS_TEX_SKIP")) sp.skip_schedule = skip;
     }
@@ -558,7 +559,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         }
         dt_nrm_bvh = now() - pts; pts = now();
         const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
-        trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh, mesh.verts.data(), mesh.faces.data()};
+        trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh, mesh.verts.data(), mesh.faces.data(), cfg.project_pbr};
         const std::vector<float> no_vp;
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
                                       : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv);
@@ -588,6 +589,10 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                 std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
                 stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
                 tex_note += ", +" + tex;
+                const auto mr = outglb.substr(0, outglb.find_last_of('.')) + "_mr.png";
+                if (stbi_write_png(mr.c_str(), bm.T, bm.T, 4, bm.mr.data(), bm.T*4))
+                    tex_note += ", +" + mr;
+                else fprintf(stderr, "cannot write %s\n", mr.c_str());
                 if (!bm.nrm.empty()) {
                     std::string ntex = outglb.substr(0, outglb.find_last_of('.')) + "_normal.png";
                     stbi_write_png(ntex.c_str(), bm.T, bm.T, 4, bm.nrm.data(), bm.T*4);
@@ -729,10 +734,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
             out_pbr = trellis::tex_decode(decoder, texlat, out_enc.coords, out_enc.subs);
             decoder.free();
             if (out_pbr.size() != (size_t)Mv * 6) throw std::runtime_error("texture voxel count differs from guide");
-            auto cl = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
-            for (int i = 0; i < Mv; ++i)
-                for (int k = 0; k < 6; ++k)
-                    out_pbr[(size_t)i * 6 + k] = cl(out_pbr[(size_t)k + 6 * i] * 0.5f + 0.5f);
+            trellis::decode_pbr_range(out_pbr, cfg.late_pbr_clamp);
         }
         std::vector<std::vector<uint8_t>>().swap(out_enc.subs);
         printf("      PBR voxels=%d @res%d\n", Mv, tres);
@@ -1160,7 +1162,8 @@ int trellis_run(const trellis::TrellisParams& settings) {
             fprintf(stderr, "[trellis] FlashAttention precision: auto (F16 fast on HTP; BF16/F32 otherwise)\n");
         } else {
             fprintf(stderr, "[trellis] FlashAttention precision: %s%s\n",
-                    trellis::g_fa_fast ? "F16 fast" : "BF16 K/V + F32 accumulation",
+                    trellis::g_fa_fast == 2 ? "F16 K/V + F32 accumulation" :
+                    trellis::g_fa_fast == 1 ? "F16 fast" : "BF16 K/V + F32 accumulation",
                     fa_auto_htp ? " (HTP default)" : "");
         }
     }
@@ -1896,10 +1899,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             ModelGuard decoder_guard{decoder};
             vector<float> pbr = trellis::tex_decode(decoder, texlat, tcoords, tsubs); decoder.free();
             if (pbr.size() != (size_t)Mv * 6) throw std::runtime_error("texture voxel count differs from guide");
-            auto cl = [](float v){ return v < 0 ? 0.f : (v > 1 ? 1.f : v); };
-            for (int i = 0; i < Mv; ++i)
-                for (int k = 0; k < 6; ++k)
-                    pbr[(size_t)i*6 + k] = cl(pbr[(size_t)k + 6*i] * 0.5f + 0.5f);
+            trellis::decode_pbr_range(pbr, cfg.late_pbr_clamp);
             return pbr;
         };
         if (cfg.tex_seed >= 0) {
@@ -1912,7 +1912,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
         colors.resize((size_t)Mv * 3);
         for (int i = 0; i < Mv; ++i)
             for (int k = 0; k < 3; ++k)
-                colors[(size_t)i*3 + k] = pbr6[(size_t)i*6 + k];
+                colors[(size_t)i*3 + k] = std::clamp(pbr6[(size_t)i*6 + k], 0.f, 1.f);
         printf("      PBR voxels=%d @res%d\n", Mv, pbr_res);
         if (dual_pbr_path) {
             rng = texture_rng;
