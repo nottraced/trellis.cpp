@@ -357,7 +357,8 @@ if(TARGET ggml-hip)
   message(STATUS "trellis.cpp: HIP/ROCm backend enabled (GPU decimation + BiRefNet deform via HIP, arch ${TRELLIS_HIP_ARCH})")
 endif()
 
-target_compile_definitions(trellis_core PRIVATE TRELLIS_BUILD_BACKEND="${TRELLIS_BUILD_BACKEND}")
+# Also used by the CLI/server to separate matte caches across backend builds.
+target_compile_definitions(trellis_core PUBLIC TRELLIS_BUILD_BACKEND="${TRELLIS_BUILD_BACKEND}")
 
 # --- executables -----------------------------------------------------------
 add_executable(trellis-smoke src/smoke_test.cpp)

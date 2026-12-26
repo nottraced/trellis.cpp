@@ -1,3 +1,4 @@
+#include "post_log.h"
 #include "flat_u64_map.h"
 #include "uv_bake.h"
 #include "voxel_pbr_sampler.h"
@@ -203,7 +204,8 @@ void decimate_cluster(const std::vector<float>& verts, int V, const std::vector<
 }
 
 int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::vector<float>* colors3,
-                  float step) {
+                  float step, std::vector<int32_t>* kept_indices) {
+    if (kept_indices) { kept_indices->clear(); kept_indices->reserve(verts.size()/3); }
     const int V = (int)verts.size() / 3;
     if (colors3 && colors3->size() != verts.size()) {   // guard: per-vertex colors out of sync
         fprintf(stderr, "  weld: colors/verts size mismatch (%zu vs %zu), ignoring colors\n",
@@ -248,6 +250,7 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
         }
         if (found < 0) {
             found = keep++;
+            if (kept_indices) kept_indices->push_back(v);
             nv.insert(nv.end(), p, p + 3);
             if (colors3) ncol.insert(ncol.end(), &(*colors3)[3*v], &(*colors3)[3*v] + 3);
             const int32_t prev = cells.exchange(ckey(cx, cy, cz), found);
@@ -259,7 +262,7 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
     const int welded = V - keep;
     verts.swap(nv);
     if (colors3) colors3->swap(ncol);
-    if (welded) { printf("  weld: V %d->%d (%d near-duplicates merged, eps=%.2g)\n", V, keep, welded, step); fflush(stdout); }
+    if (welded) { post_log::print("  weld: V %d->%d (%d near-duplicates merged, eps=%.2g)\n", V, keep, welded, step); post_log::flush(); }
     return welded;
 }
 
@@ -378,8 +381,8 @@ void clean_mesh(int V, std::vector<int32_t>& faces) {
     }
     int nf = 0;
     for (int f = 0; f < F; ++f) if (flip[f]) { std::swap(faces[3*f+1], faces[3*f+2]); ++nf; }
-    printf("    [clean] faces=%d, flipped %d for consistent winding\n", F, nf);
-    fflush(stdout);
+    post_log::print("    [clean] faces=%d, flipped %d for consistent winding\n", F, nf);
+    post_log::flush();
 }
 
 void decimate_simplify(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
@@ -521,7 +524,7 @@ int fill_holes(std::vector<float>& verts, std::vector<int32_t>& faces, float max
     if (F == 0) return 0;
     const int V = (int)(verts.size() / 3);
     if (!std::all_of(faces.begin(), faces.end(), [V](int32_t i) { return vertex_index_valid(i, V); })) {
-        printf("  fill_holes: skipped, face index outside [0,%d)\n", V);
+        post_log::print("  fill_holes: skipped, face index outside [0,%d)\n", V);
         return -1;
     }
     // count uses of each undirected edge; remember one directed representative
@@ -681,9 +684,9 @@ int fill_small_holes(std::vector<int32_t>& faces, int max_loop) {
                 if (kv.second.count == 1) boundary.push_back(kv.second.directed);
         }
         if (F >= 1000000) {
-            printf("  [fill-holes-stream] %s F=%zu boundary=%zu (single edge map)\n",
+            post_log::print("  [fill-holes-stream] %s F=%zu boundary=%zu (single edge map)\n",
                    pass, F, boundary.size());
-            fflush(stdout);
+            post_log::flush();
         }
         return boundary;
     };
@@ -734,8 +737,8 @@ int fill_small_holes(std::vector<int32_t>& faces, int max_loop) {
         std::vector<uint64_t>().swap(boundary);
         boundary = collect_boundary("undirected");
     } else if (faces.size() / 3 >= 1000000) {
-        printf("  [fill-holes-stream] undirected: reusing boundary (directed pass filled 0)\n");
-        fflush(stdout);
+        post_log::print("  [fill-holes-stream] undirected: reusing boundary (directed pass filled 0)\n");
+        post_log::flush();
     }
     std::unordered_map<int, std::vector<int>> adj;
     for (uint64_t k : boundary) {
@@ -764,7 +767,7 @@ int fill_small_holes(std::vector<int32_t>& faces, int max_loop) {
         }
         ++filled;
     }
-    if (filled) { printf("  fill_holes: %d boundary loops filled (+%zu faces)\n", filled, added); fflush(stdout); }
+    if (filled) { post_log::print("  fill_holes: %d boundary loops filled (+%zu faces)\n", filled, added); post_log::flush(); }
     return filled;
 }
 

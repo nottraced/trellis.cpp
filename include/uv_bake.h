@@ -109,7 +109,8 @@ int fill_small_holes(std::vector<int32_t>& faces, int max_loop = 64);
 // positions for corners shared across cells, so the raw mesh is full of hairline cracks that
 // read as borders: they produce pinhole boundary loops and block edge-collapse simplification.
 int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces,
-                  std::vector<float>* colors3 = nullptr, float step = 1.0f / 8192.0f);
+                  std::vector<float>* colors3 = nullptr, float step = 1.0f / 8192.0f,
+                  std::vector<int32_t>* kept_indices = nullptr);  // original vertex per welded vertex
 
 // verts [V*3], faces [F*3], pbr6 [V*6] per-vertex (base3, metallic, roughness, alpha) in [0,1].
 // Unwraps with xatlas, shades texels from `vox` (trilinear volume sampling) when provided,

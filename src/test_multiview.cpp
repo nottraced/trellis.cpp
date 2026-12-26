@@ -191,6 +191,75 @@ static void test_sampler_fake() {
     }
 }
 
+static void test_flow_schedules() {
+    float a = 1, b = 2, negative = 0;
+    int pos = 0, neg = 0;
+    FlowFwd fwd = [&](const vector<float>& x, float ts, const FlowCond& c) {
+        if (c.cond == &negative) ++neg;
+        else ++pos;
+        return vector<float>(x.size(), ts / 1000.0f + *c.cond);
+    };
+    SamplerParams sp;
+    sp.guidance_strength = 1;
+    auto run = [&] {
+        pos = neg = 0;
+        return sample_flow(fwd, {0}, &a, &negative, sp)[0];
+    };
+    const float ref = run();
+    sp.skip_schedule = "every2";
+    CHECK(std::fabs(run() - ref) < 1e-6f && pos == 8, "linear extrapolation of affine velocity");
+    sp.steps = 4;
+    run();
+    CHECK(pos == 4, "every2 must leave Turbo alone");
+    sp.steps = 8;
+    sp.skip_schedule = "0,1,2,3,7,9";
+    vector<vector<float>> trace;
+    pos = 0;
+    sample_flow(fwd, {0}, &a, &negative, sp, &trace);
+    CHECK(pos == 6 && trace.size() == 8, "protected steps and full Euler trace");
+    CHECK((trace[2][0] - trace[3][0]) * 8 == 1.6875f, "consecutive skips use clamped computed history");
+    sp.extrap_mode = ExtrapMode::Hold;
+    trace.clear();
+    sample_flow(fwd, {0}, &a, &negative, sp, &trace);
+    CHECK((trace[2][0] - trace[3][0]) * 8 == 1.875f, "hold uses the last computed velocity");
+
+    sp.guidance_strength = 2;
+    sp.neg_stride = 2;
+    sp.gi0 = 0;
+    sp.skip_schedule = "3,5";
+    run();
+    CHECK(pos == 6 && neg == 4, "six computed guided steps need four negatives");
+    sp.guidance_strength = 0;
+    run();
+    CHECK(pos == 0 && neg == 4, "negative-only steps");
+    sp.guidance_strength = 2;
+    sp.skip_schedule.clear();
+    sp.gi0 = 0.6f;
+    run();
+    CHECK(pos == 8 && neg == 3, "refresh at guidance interval end");
+
+    const float weights[] = {0.25f, 0, 0.75f, 1};
+    MultiViewCond mv{{&a, &b}, &negative, weights, 2};
+    sp.mv_stride = 2;
+    sp.gi0 = 0;
+    for (bool renorm : {false, true}) {
+        sp.mv_renorm = renorm;
+        pos = neg = 0;
+        auto y = sample_flow_mv(fwd, {0, 0}, mv, sp);
+        CHECK(pos == 12 && neg == 5 && std::isfinite(y[1]), "alternating views with shared negatives");
+        sp.guidance_strength = 1;
+        trace.clear();
+        sample_flow_mv(fwd, {0, 0}, mv, sp, &trace);
+        const float third = (trace[1][0] - trace[2][0]) * 8;
+        CHECK(third == (renorm ? 1.75f : 2.59375f), "active-view weighting and cached-view reuse");
+        sp.guidance_strength = 2;
+    }
+    sp.skip_schedule = "every2";
+    pos = neg = 0;
+    sample_flow_mv(fwd, {0, 0}, mv, sp);
+    CHECK(pos == 10 && neg == 4, "skipping must bypass all views and the shared negative");
+}
+
 // ---------------------------------------------------------------- T3
 static void test_step_parity(const string& dir) {
     const char* cases[] = { "dense_cfg_rescale", "dense_cfg", "sparse_cfg", "sparse_nocfg", "sparse_gs0" };
@@ -311,6 +380,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_cli();
     test_sampler_fake();
+    test_flow_schedules();
     if (argc > 1) test_weights(argv[1]); else printf("T1 skipped (no weights dir)\n");
     if (argc > 2) test_step_parity(argv[2]); else printf("T3 skipped (no step dir)\n");
     printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL OK", g_fail, g_fail == 1 ? "" : "s");

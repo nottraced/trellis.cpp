@@ -24,6 +24,10 @@ ShapeOut shape_decode(const Model& m, const std::vector<float>& latent,
 std::vector<std::array<int,3>> shape_upsample(const Model& m, const std::vector<float>& latent,
                                               const std::vector<std::array<int,3>>& coords0);
 
+// Same upsample, retaining the four masks to guide a mixed-resolution texture decode.
+ShapeOut shape_upsample_with_subs(const Model& m, const std::vector<float>& latent,
+                                  const std::vector<std::array<int,3>>& coords0);
+
 // Texture (PBR) decoder: SparseUnetVaeDecoder driven by the shape decoder's `subs` so it grows
 // the IDENTICAL voxel tree. tex_latent: [32*N0]; returns 6-ch PBR [6*M] (channel-major) at the
 // SAME final coords/order as shape_decode (base_color3, metallic, roughness, alpha) — pre *0.5+0.5.

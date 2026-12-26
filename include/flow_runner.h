@@ -17,6 +17,7 @@ namespace trellis {
 struct Model;
 class GraphExec;
 
+enum class ExtrapMode { Linear, Hold };
 struct SamplerParams {
     int   steps             = 12;
     float guidance_strength = 7.5f;
@@ -25,6 +26,11 @@ struct SamplerParams {
     float gi1               = 1.0f;
     float rescale_t         = 1.0f;
     float sigma_min         = 1e-5f;
+    std::string skip_schedule;  // comma-separated zero-based indices, or "every2"
+    ExtrapMode extrap_mode  = ExtrapMode::Linear;
+    int neg_stride          = 1;
+    int mv_stride           = 1;
+    bool mv_renorm          = false;
 };
 
 // One branch of the classifier-free guidance pair. `cond` is the cross-attention context that
@@ -56,9 +62,12 @@ private:
     const Model& m_; DiTParams p_; int N_, Lc_;
     ggml_context* ctx_ = nullptr; ggml_cgraph* g_ = nullptr;
     // Owns graph allocation and execution for both direct and scheduled backends.
+    struct Persistent;
+    std::unique_ptr<Persistent> persistent_;
     std::unique_ptr<GraphExec> exec_;
+    bool build(bool cache);
     ggml_tensor *gh0_, *gtf_, *gcond_, *gproj_ = nullptr, *gcos_, *gsin_, *gout_;
-    std::vector<float> rcos_, rsin_;   // re-uploaded each forward (gallocr may reuse input buffers)
+    std::vector<float> rcos_, rsin_;   // fallback when inputs belong to gallocr
     std::map<std::string, ggml_tensor*> inter_;   // [dbg] named intermediates for NaN localization
     bool dbg_nan_ = false, dbg_done_ = false;
     int  n_fwd_ = 0;

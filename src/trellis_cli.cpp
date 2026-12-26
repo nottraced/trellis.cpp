@@ -21,15 +21,24 @@
 #include "dual_grid.h"
 #include "mesh_glb.h"
 #include "uv_bake.h"
+#include "post_log.h"
 #include "tri_bvh.h"
 #include "remesh_dc.h"
 #include "mesh_shape.h"
 #include "stb_image_write.h"
 #include "trellis_run.h"
 #include "retopo_process.h"
+#include "bg_cache.h"
 #include "ggml.h"   // proj_in_channels is read straight off the checkpoint's proj_linear weight
 #include "ggml-cpu.h"   // ggml_backend_is_cpu: the BiRefNet retry only makes sense off the CPU
 
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <memory>
+#include <utility>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -52,6 +61,54 @@
 
 using std::vector;
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// A model owns backend storage but has no destructor. Release on failed
+// graph builds / forwards as well as on normal early release between stages.
+struct ModelGuard {
+    trellis::Model& model;
+    ~ModelGuard() { model.free(); }
+};
+
+static bool env_on(const char* name) {
+    const char* value = std::getenv(name);
+    return value && *value && *value != '0';
+}
+
+static int stride_env(const char* key, int fallback) {
+    const char* value = std::getenv(key);
+    if (!value) return fallback;
+    int stride = 0;
+    const auto result = std::from_chars(value, value + std::strlen(value), stride);
+    if (result.ec == std::errc{} && !*result.ptr && stride > 0) return stride;
+    fprintf(stderr, "[flow] ignoring invalid %s=%s\n", key, value);
+    return fallback;
+}
+
+static float interval_env(const char* key, float fallback) {
+    const char* value = std::getenv(key);
+    if (!value) return fallback;
+    char* end = nullptr;
+    const float t = std::strtof(value, &end);
+    if (end != value && !*end && t >= 0 && t <= 1) return t;
+    fprintf(stderr, "[flow] ignoring invalid %s=%s\n", key, value);
+    return fallback;
+}
+
+static void configure_sampler(trellis::SamplerParams& sp, const char* stage) {
+    const char* skip = std::getenv((std::string("TRELLIS_") + stage + "_SKIP").c_str());
+    if (!skip) skip = std::getenv("TRELLIS_FLOW_SKIP");
+    if (skip) sp.skip_schedule = skip;
+    if (const char* mode = std::getenv("TRELLIS_FLOW_EXTRAP"); mode && !std::strcmp(mode, "hold"))
+        sp.extrap_mode = trellis::ExtrapMode::Hold;
+    sp.neg_stride = stride_env("TRELLIS_CFG_NEG_STRIDE", 1);
+    if (!std::strcmp(stage, "SS")) {
+        sp.neg_stride = stride_env("TRELLIS_SS_NEG_STRIDE", env_on("TRELLIS_SS_NEG_CACHE") ? 2 : sp.neg_stride);
+        sp.gi0 = interval_env("TRELLIS_SS_GI0", sp.gi0);
+        sp.gi1 = interval_env("TRELLIS_SS_GI1", sp.gi1);
+    }
+    sp.mv_stride = stride_env("TRELLIS_MV_STRIDE", env_on("TRELLIS_MV_ALT") ? 2 : 1);
+    if (const char* mode = std::getenv("TRELLIS_MV_SKIP_MODE")) sp.mv_renorm = !std::strcmp(mode, "renorm");
+}
+
 static bool backend_is_htp(const std::string& backend) {
     if (backend.size() != 3) return false;
     return std::tolower((unsigned char)backend[0]) == 'h' &&
@@ -90,6 +147,26 @@ static const float SHAPE_STD[32]={5.972266f,4.706852f,5.445010f,5.209927f,5.3202
 static const float TEX_MEAN[32]={3.501659f,2.212398f,2.226094f,0.251093f,-0.026248f,-0.687364f,0.439898f,-0.928075f,0.029398f,-0.339596f,-0.869527f,1.038479f,-0.972385f,0.126042f,-1.129303f,0.455149f,-1.209521f,2.069067f,0.544735f,2.569128f,-0.323407f,2.293000f,-1.925608f,-1.217717f,1.213905f,0.971588f,-0.023631f,0.106750f,2.021786f,0.250524f,-0.662387f,-0.768862f};
 static const float TEX_STD[32]={2.665652f,2.743913f,2.765121f,2.595319f,3.037293f,2.291316f,2.144656f,2.911822f,2.969419f,2.501689f,2.154811f,3.163343f,2.621215f,2.381943f,3.186697f,3.021588f,2.295916f,3.234985f,3.233086f,2.260140f,2.874801f,2.810596f,3.292720f,2.674999f,2.680878f,2.372054f,2.451546f,2.353556f,2.995195f,2.379849f,2.786195f,2.775190f};
 
+static std::vector<unsigned char> neural_cutout(const std::string& img, const std::string& models,
+        int gpu, bool cpu, int& size, const std::function<const trellis::Model&()>& load) {
+    namespace cache = trellis::bg_cache;
+    std::filesystem::path path;
+    std::vector<float> logits;
+    if (!env_on("TRELLIS_NO_BG_CACHE")) {
+        std::string backend = trellis::g_backend;
+        if (backend.empty()) {
+            if (const char* e = std::getenv("TRELLIS_BACKEND")) backend = e;
+        }
+        path = cache::entry(img, models + "/birefnet.gguf", cpu ? "CPU" : backend + "/" + std::to_string(gpu));
+        logits = cache::read(path);
+        printf("      [bg-cache] %s\n", logits.empty() ? "miss" : "hit");
+    }
+    const bool miss = logits.empty() && !path.empty();
+    auto result = trellis::birefnet_cutout(img, load, gpu < 0 ? 0 : gpu, size, logits);
+    if (miss && !result.empty()) cache::write(path, logits);
+    return result;
+}
+
 // Shared background-removal helper for single-image pipelines (Direct3D-V3 and --texture-mesh),
 // mirroring the GPU -> CPU -> threshold fallback of the main multi-view loop.
 static std::vector<unsigned char> make_cutout(const std::string& img, const std::string& M,
@@ -108,7 +185,7 @@ static std::vector<unsigned char> make_cutout(const std::string& img, const std:
 
     trellis::Model bm;
     bool bm_cpu = false;
-    struct BmGuard { trellis::Model& m; ~BmGuard() { m.free(); } } guard{bm};
+    ModelGuard guard{bm};
     auto load_bm = [&](bool on_cpu) {
         bm.free();
         const std::string saved = trellis::g_backend;
@@ -120,13 +197,15 @@ static std::vector<unsigned char> make_cutout(const std::string& img, const std:
     };
     std::vector<unsigned char> cutout;
     try {
-        load_bm(bg_on_cpu);
-        cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz);
+        cutout = neural_cutout(img, M, gpu, bg_on_cpu, cut_sz, [&]() -> const trellis::Model& {
+            load_bm(bg_on_cpu);
+            return bm;
+        });
     } catch (const trellis::BirefnetAllocError& e) {
         printf("      %s\n", e.what());
         if (!bm_cpu) {
             printf("      -> retrying BiRefNet on the CPU backend (same matte, slower)\n"); fflush(stdout);
-            try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz); }
+            try { cutout = neural_cutout(img, M, gpu, true, cut_sz, [&]() -> const trellis::Model& { load_bm(true); return bm; }); }
             catch (const std::exception& e2) { printf("      %s\n", e2.what()); }
         }
         if (cutout.empty()) {
@@ -136,6 +215,60 @@ static std::vector<unsigned char> make_cutout(const std::string& img, const std:
         }
     }
     return cutout;
+}
+
+struct MeshPost {
+    trellis::TriBvh bvh;  // borrows the welded mesh through UV bake
+    trellis::Mesh rm;
+    std::vector<int32_t> kept;
+    size_t filled_vertices = 0;
+    std::string log;
+    double weld = 0, fill = 0, bvh_time = 0, remesh = 0, clean = 0, cpu_bg = 0;
+};
+
+static void remap_weld_colors(std::vector<float>& colors, const MeshPost& post, bool same_resolution) {
+    if (same_resolution && colors.size() < post.filled_vertices * 3)
+        colors.resize(post.filled_vertices * 3, 0.5f);
+    if (colors.size() == post.filled_vertices * 3) {
+        // weld_vertices keeps first occurrences in ascending order. Compact
+        // in place, including the neutral caps, exactly as the serial weld.
+        for (size_t i = 0; i < post.kept.size(); ++i)
+            for (size_t c = 0; c < 3; ++c)
+                colors[3*i + c] = colors[3*(size_t)post.kept[i] + c];
+        colors.resize(post.kept.size() * 3);
+    } else colors.clear();
+}
+
+static void fill_decoded_holes(trellis::Mesh& mesh) {
+    // Fill cracks before remeshing so the narrow-band in/out test is unambiguous.
+    const int nh = trellis::fill_holes(mesh.verts, mesh.faces, 3e-2f);
+    if (nh > 0) trellis::post_log::print("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
+}
+
+static void prepare_mesh(trellis::Mesh& mesh, int geom_res, const trellis::TrellisParams& cfg,
+                         MeshPost& post, std::vector<float>* colors, std::vector<int32_t>* kept) {
+    double pts = now();
+    trellis::weld_vertices(mesh.verts, mesh.faces, colors,
+                           1.0f / ((float)geom_res * 8.0f), kept);
+    post.weld = now() - pts; pts = now();
+    trellis::fill_small_holes(mesh.faces);
+    post.fill = now() - pts; pts = now();
+    post.bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F());
+    post.bvh_time = now() - pts; pts = now();
+    int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
+    auto& rm = post.rm;
+    rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(),
+                                         post.bvh, geom_res, remesh_band);
+    post.remesh = now() - pts; pts = now();
+    if (rm.F() > 0) {
+        trellis::clean_mesh(rm.V(), rm.faces);
+        if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
+            int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
+            trellis::post_log::print("  remesh postproc: dropped %d floater comps -> V=%d F=%d\n", ndrop, rm.V(), rm.F());
+            trellis::post_log::flush();
+        }
+    }
+    post.clean = now() - pts;
 }
 
 // Shared postprocess + export for all textured pipelines (TRELLIS.2, Pixal3D, Direct3D-V3,
@@ -158,7 +291,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                                 const std::filesystem::path& retopo_run,
                                 uint32_t run_seed,
                                 double t0,
-                                bool allow_untextured_fallback) {
+                                bool allow_untextured_fallback, MeshPost* prepared = nullptr) {
     namespace fs = std::filesystem;
     const std::string& outglb = cfg.output;
     const bool cascade = cfg.cascade;
@@ -362,31 +495,13 @@ static int export_textured_mesh(trellis::Mesh& mesh,
 #endif
         }
         const double pt0 = now();
-        double dt_weld = 0, dt_fill = 0, dt_bvh = 0, dt_remesh = 0, dt_clean = 0;
+        MeshPost local;
+        MeshPost& post = prepared ? *prepared : local;
+        if (!prepared) prepare_mesh(mesh, geom_res, cfg, post, colors.empty() ? nullptr : &colors, nullptr);
+        auto& bvh = post.bvh;
+        auto& rm = post.rm;
         double dt_decim = 0, dt_post_decim = 0, dt_nrm_bvh = 0, dt_uv = 0, dt_glb = 0;
-        double pts = pt0;
-        trellis::weld_vertices(mesh.verts, mesh.faces, colors.empty() ? nullptr : &colors,
-                               1.0f / ((float)geom_res * 8.0f));
-        dt_weld = now() - pts; pts = now();
-        trellis::fill_small_holes(mesh.faces);
-        dt_fill = now() - pts; pts = now();
-        trellis::TriBvh bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
-                                                     mesh.faces.data(), mesh.F());
-        dt_bvh = now() - pts; pts = now();
-        int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
-        trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
-                                                          mesh.faces.data(), mesh.F(),
-                                                          bvh, geom_res, remesh_band);
-        dt_remesh = now() - pts; pts = now();
-        if (rm.F() > 0) {
-            trellis::clean_mesh(rm.V(), rm.faces);
-            if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
-                int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
-                printf("  remesh postproc: dropped %d floater comps -> V=%d F=%d\n", ndrop, rm.V(), rm.F());
-                fflush(stdout);
-            }
-        }
-        dt_clean = now() - pts; pts = now();
+        double pts = now();
         const std::vector<float>& sverts = rm.F() > 0 ? rm.verts : mesh.verts;
         const std::vector<int32_t>& sfaces = rm.F() > 0 ? rm.faces : mesh.faces;
         std::vector<float> dv, dp; std::vector<int32_t> df;
@@ -476,7 +591,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                                         bm.tangents.empty() ? nullptr : bm.tangents.data());
             dt_glb = now() - pts;
             printf("  [post-time] weld=%.2fs fill=%.2fs bvh=%.2fs remesh=%.2fs clean=%.2fs decim=%.2fs post_decim=%.2fs nrm_bvh=%.2fs uv=%.2fs glb=%.2fs total=%.2fs\n",
-                   dt_weld, dt_fill, dt_bvh, dt_remesh, dt_clean, dt_decim, dt_post_decim, dt_nrm_bvh, dt_uv, dt_glb, now() - pt0);
+                   post.weld, post.fill, post.bvh_time, post.remesh, post.clean, dt_decim, dt_post_decim, dt_nrm_bvh, dt_uv, dt_glb, now() - pt0 + post.cpu_bg);
             fflush(stdout);
             static const bool dump_tex_env = []() {
                 const char* e = std::getenv("TRELLIS_DUMP_TEX");
@@ -600,8 +715,9 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
         {
             const std::string tflow = M + (tres == 1024 ? "/tex_flow_1024.gguf" : "/tex_flow_512.gguf");
             trellis::Model m = trellis::Model::load(tflow, gpu);
+            ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 64; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
-            trellis::DitRunner* run = trellis::make_sparse_runner(m, p, out_enc.coords, Lc);
+            std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, out_enc.coords, Lc));
             trellis::FlowFwd fwd = [&](const vector<float>& st, float ts, const trellis::FlowCond& c) {
                 vector<float> x64((size_t)64 * tN);
                 for (int n = 0; n < tN; ++n) {
@@ -611,25 +727,27 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
                 return run->forward(x64, ts, c);
             };
             trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.tex_steps, cfg.steps); sp.guidance_strength = 1.0f; sp.guidance_rescale = 0.0f; sp.gi0 = 0.6f; sp.gi1 = 0.9f; sp.rescale_t = 3.0f;
+            configure_sampler(sp, "TEX");
             printf("      [tex] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, tN); fflush(stdout);
             texlat = trellis::sample_flow(fwd, noise((size_t)32 * tN),
                                           trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
-            delete run; m.free();
+            run.reset(); m.free();
         }
         for (int n = 0; n < tN; ++n)
             for (int c = 0; c < 32; ++c)
                 texlat[(size_t)c + 32 * n] = texlat[(size_t)c + 32 * n] * TEX_STD[c] + TEX_MEAN[c];
 
         const int Mv = (int)out_enc.fine_coords.size();
-        out_pbr.resize((size_t)Mv * 6);
         {
             trellis::Model decoder = trellis::Model::load(M + "/tex_dec.gguf", gpu);
-            vector<float> pbr = trellis::tex_decode(decoder, texlat, out_enc.coords, out_enc.subs);
+            ModelGuard decoder_guard{decoder};
+            out_pbr = trellis::tex_decode(decoder, texlat, out_enc.coords, out_enc.subs);
             decoder.free();
+            if (out_pbr.size() != (size_t)Mv * 6) throw std::runtime_error("texture voxel count differs from guide");
             auto cl = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
             for (int i = 0; i < Mv; ++i)
                 for (int k = 0; k < 6; ++k)
-                    out_pbr[(size_t)i * 6 + k] = cl(pbr[(size_t)k + 6 * i] * 0.5f + 0.5f);
+                    out_pbr[(size_t)i * 6 + k] = cl(out_pbr[(size_t)k + 6 * i] * 0.5f + 0.5f);
         }
         std::vector<std::vector<uint8_t>>().swap(out_enc.subs);
         printf("      PBR voxels=%d @res%d\n", Mv, tres);
@@ -724,14 +842,16 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         vector<std::array<int, 3>> coords;
         {
             trellis::Model m = trellis::Model::load(M + "/ss_flow.gguf", gpu);
+            ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
-            trellis::DitRunner* run = trellis::make_dense_runner(m, p, 16, Lc);
+            std::unique_ptr<trellis::DitRunner> run(trellis::make_dense_runner(m, p, 16, Lc));
             trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
             trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.ss_steps, cfg.steps); sp.guidance_strength = cfg.gss; sp.guidance_rescale = 0.7f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 5.0f;
+            configure_sampler(sp, "SS");
             printf("      [ss] steps=%d gs=%.2f\n", sp.steps, sp.guidance_strength); fflush(stdout);
             vector<float> z = trellis::sample_flow(fwd, noise(8 * 4096),
                                                    trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
-            delete run; m.free();
+            run.reset(); m.free();
             vector<float> zdec(8 * 4096);
             for (int c = 0; c < 8; ++c) for (int sp2 = 0; sp2 < 4096; ++sp2) zdec[(size_t)c * 4096 + sp2] = z[c + 8 * sp2];
             const std::string saved_backend = trellis::g_backend;
@@ -748,14 +868,16 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         {
             const int n = (int)coords.size();
             trellis::Model m = trellis::Model::load(M + "/shape_flow_512.gguf", gpu);
+            ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
-            trellis::DitRunner* run = trellis::make_sparse_runner(m, p, coords, Lc);
+            std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, coords, Lc));
             trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
             trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.shape_steps, cfg.steps); sp.guidance_strength = cfg.gsh; sp.guidance_rescale = 0.5f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 3.0f;
+            configure_sampler(sp, "SHAPE");
             printf("      [shape] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, n); fflush(stdout);
             vector<float> sn = trellis::sample_flow(fwd, noise((size_t)32 * n),
                                                     trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
-            delete run; m.free();
+            run.reset(); m.free();
             slat_dn.resize(sn.size());
             for (int i = 0; i < n; ++i)
                 for (int c = 0; c < 32; ++c)
@@ -1167,7 +1289,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     const bool bg_on_cpu = backend_is_htp(requested_backend);
     trellis::Model bm;
     bool bm_loaded = false, bm_cpu = false;
-    struct BmGuard { trellis::Model& m; ~BmGuard() { m.free(); } } bm_guard{bm};
+    ModelGuard bm_guard{bm};
     auto load_bm = [&](bool on_cpu) {
         bm.free(); bm_loaded = false;
         const std::string bg_saved_backend = trellis::g_backend;
@@ -1212,13 +1334,15 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             // the flow stages that follow would have fit. So: GPU, then the same model on the CPU
             // backend (same output, slower), and in auto mode the threshold matte as a last resort.
             try {
-                if (!bm_loaded) load_bm(bg_on_cpu);
-                cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz);
+                cutout = neural_cutout(img, M, gpu, bg_on_cpu || bm_cpu, cut_sz, [&]() -> const trellis::Model& {
+                    if (!bm_loaded) load_bm(bg_on_cpu);
+                    return bm;
+                });
             } catch (const trellis::BirefnetAllocError& e) {
                 printf("      %s\n", e.what());
                 if (!bm_cpu) {
                     printf("      -> retrying BiRefNet on the CPU backend (same matte, slower)\n"); fflush(stdout);
-                    try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz); }
+                    try { cutout = neural_cutout(img, M, gpu, true, cut_sz, [&]() -> const trellis::Model& { load_bm(true); return bm; }); }
                     catch (const std::exception& e2) { printf("      %s\n", e2.what()); }
                 }
                 if (cutout.empty()) {
@@ -1395,15 +1519,17 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     printf("[3/6] sparse-structure flow + decode\n");
     {
         trellis::Model m = trellis::Model::load(M + FP + "ss_flow.gguf", gpu);
+        ModelGuard flow_guard{m};
         trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         // The sparse-structure DiT is dense at 16^3, and Pixal3D's SS stage projects a 16^3 grid,
         // so its proj tokens line up one-to-one with the DiT tokens in the same x-major order.
         trellis::ProjCond pc;
         if (pix) pc = build_proj(16, 512, 0, p.proj_ch, nullptr);
-        trellis::DitRunner* run = trellis::make_dense_runner(m, p, 16, Lc);
+        std::unique_ptr<trellis::DitRunner> run(trellis::make_dense_runner(m, p, 16, Lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.ss_steps, cfg.steps); sp.guidance_strength=cfg.gss; sp.guidance_rescale=0.7f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=5.0f;
+        configure_sampler(sp, "SS");
         printf("      [ss] steps=%d gs=%.2f\n", sp.steps, sp.guidance_strength); fflush(stdout);
         vector<float> z;
         if (mv_on(1)) {
@@ -1415,7 +1541,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                     trellis::FlowCond(cond.data(), pix ? pc.proj.data()     : nullptr),
                     trellis::FlowCond(neg.data(),  nullptr), sp);  // [8,4096] ne0=8
         }
-        delete run; m.free();
+        run.reset(); m.free();
         // transpose [8,L] -> torch [8,16,16,16] memory (c*4096 + sp)
         vector<float> zdec(8*4096);
         for (int c = 0; c < 8; ++c) for (int sp2 = 0; sp2 < 4096; ++sp2) zdec[(size_t)c*4096 + sp2] = z[c + 8*sp2];
@@ -1457,13 +1583,15 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         const int lc = cs.lc;
         const int n = (int)cds.size();
         trellis::Model m = trellis::Model::load(path, gpu);
+        ModelGuard flow_guard{m};
         trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         trellis::ProjCond pc;
         if (pix) pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
-        trellis::DitRunner* run = trellis::make_sparse_runner(m, p, cds, lc);
+        std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, cds, lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.shape_steps, cfg.steps); sp.guidance_strength=cfg.gsh; sp.guidance_rescale=0.5f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=3.0f;
+        configure_sampler(sp, "SHAPE");
         printf("      [shape] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, n); fflush(stdout);
         vector<float> sn;
         if (mv_on(2)) {
@@ -1476,7 +1604,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                      trellis::FlowCond(cnd,  pix ? pc.proj.data()     : nullptr),
                      trellis::FlowCond(ncnd, nullptr), sp);   // [32,n]
         }
-        delete run; m.free();
+        run.reset(); m.free();
         return sn;
     };
 
@@ -1484,6 +1612,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     vector<std::array<int,3>> shc;           // coords where the shape SLAT lives + is decoded
     int RES = 512;                           // final grid resolution
     const CondSet* cs_dec = &cs512;          // conds used by the HR shape + tex flows
+    trellis::ShapeOut so_tex;  // possible res-512 guide, including masks in original voxel order
     vector<float> lr_norm, lr_dn;            // LR (res-512) shape slat @res32 — reused for the res-512 tex path
     if (refine) {
         // The reference refiner: quantize the mesh's fine coords to the latent grid (with the
@@ -1526,9 +1655,14 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         dt_shape_lr = now() - t_slr;
         // (2) decoder.upsample(LR slat, 4) -> res512 coords
         const double t_sup = now();
-        vector<std::array<int,3>> hr_coords;
-        { trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
-          hr_coords = trellis::shape_upsample(m, lr_dn, coords); m.free(); }
+        const bool keep_guide = do_tex && !pix && !refine && (cfg.tex_res <= 0 || cfg.tex_res == 512)
+                             && !env_on("TRELLIS_NO_GUIDE_REUSE");
+        {
+            trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
+            ModelGuard guard{m};
+            if (keep_guide) so_tex = trellis::shape_upsample_with_subs(m, lr_dn, coords);
+            else so_tex.coords = trellis::shape_upsample(m, lr_dn, coords);
+        }
         dt_shape_up = now() - t_sup;
         // (3) quantize res512 -> res(hr_res//16) with the reference's adaptive token-budget backoff:
         //     start at hr_target, step -128 toward the 1024 floor while the unique token count
@@ -1536,7 +1670,8 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         //     (1536->96, 1408->88, ..., 1024->64). See quantize_with_backoff for why the two
         //     families quantize differently.
         int hr_res = hr_target;
-        shc = quantize_with_backoff(hr_coords, 512, hr_target, max_tok, pix, hr_res);
+        shc = quantize_with_backoff(so_tex.coords, 512, hr_target, max_tok, pix, hr_res);
+        if (!keep_guide) so_tex = {};
         // (4) HR shape flow @res(hr_res//16) with cond_1024. The projection grid follows the same
         //     backoff as the token grid — Pixal3D overrides its cond model's grid_resolution to
         //     hr_res//16 for exactly this reason — while the NAF target stays at the stage's 512.
@@ -1578,20 +1713,20 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     dt_shape = now() - st_t; st_t = now();
     trellis::Mesh mesh;
     trellis::ShapeOut so;
+    constexpr int DENSE_TEX = 9000000;
+    bool mixed = false;
     trellis::Model shape_dec_reuse;
-    bool shape_dec_live = false;
-    struct ShapeDecGuard { trellis::Model& m; bool& live; ~ShapeDecGuard() { if (live) { m.free(); live = false; } } } sd_guard{shape_dec_reuse, shape_dec_live};
+    ModelGuard sd_guard{shape_dec_reuse};
     {
         shape_dec_reuse = trellis::Model::load(M + "/shape_dec.gguf", gpu);
-        shape_dec_live = true;
         so = trellis::shape_decode(shape_dec_reuse, slat_dn, shc, RES);
-        // Keep shape_dec.gguf loaded only if [6/7] will immediately run the mixed res-512 tex-guide
-        // decode (before tex_flow_512 loads — zero VRAM overlap with any flow model).
-        constexpr int DENSE_TEX_EARLY = 9000000;
-        const int early_tex_res = cfg.tex_res > 0 ? cfg.tex_res
-                                : (cascade && (int)so.coords.size() > DENSE_TEX_EARLY ? 512 : RES);
-        const bool need_tex_guide = do_tex && cascade && early_tex_res != RES && !pix && !refine;
-        if (!need_tex_guide) { shape_dec_reuse.free(); shape_dec_live = false; }
+        // Decide once, after backoff and the actual HR decode. Retain the model only
+        // for the original fallback path when we have no usable LR subdivision tree.
+        const int tex_res = cfg.tex_res > 0 ? cfg.tex_res
+                          : (cascade && (int)so.coords.size() > DENSE_TEX ? 512 : so.res);
+        mixed = do_tex && cascade && tex_res != so.res && !pix && !refine;
+        if (!mixed || tex_res != 512 || so_tex.subs.size() != 4 || so_tex.coords.empty()) so_tex = {};
+        if (!mixed || !so_tex.subs.empty()) shape_dec_reuse.free();
         printf("      decoded voxels @res%d = %d\n", so.res, (int)so.coords.size());
         mesh = trellis::dual_grid_to_mesh(so);
         // feats7 is consumed by dual_grid_to_mesh and is never referenced again.
@@ -1606,13 +1741,31 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         }
     }
     printf("      mesh V=%d F=%d\n", mesh.V(), mesh.F());
-    {   // reference postprocess fills small holes BEFORE the remesh (max_hole_perimeter=3e-2):
-        // open cracks make the narrow-band in/out test ambiguous and leak holes into the
-        // remeshed surface (ours had ~30x the reference's boundary edges without this).
-        const int nh = trellis::fill_holes(mesh.verts, mesh.faces, 3e-2f);
-        if (nh > 0) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
+    const size_t orig_mesh_V = (size_t)mesh.V();
+    MeshPost post;
+    // std::launch::async joins on future destruction (including early return / unwind).
+    // Only the worker accesses mesh and post until get(), which rethrows worker errors.
+    std::future<void> worker;
+    if (do_tex && !cfg.retopo && !cfg.retopo_dual_pbr && cfg.dump_post.empty()
+        && !env_on("TRELLIS_NO_OVERLAP") && !std::getenv("TRELLIS_DUMP_DECMESH")
+        && !std::getenv("TRELLIS_DUMP_POST") && !std::getenv("TRELLIS_DUMP_DUAL_PBR_POST")
+        && !std::getenv("TRELLIS_STOP_AFTER_POST_DUMP")) {
+        try {
+            worker = std::async(std::launch::async, [&mesh, &post, &cfg, RES] {
+                trellis::post_log::Capture capture(post.log);
+                const double start = now();
+                fill_decoded_holes(mesh);
+                post.filled_vertices = (size_t)mesh.V();
+                prepare_mesh(mesh, RES, cfg, post, nullptr, &post.kept);
+                post.cpu_bg = now() - start;
+            });
+        } catch (const std::system_error&) {
+            // Thread resources unavailable. Execute the original serial path.
+        }
     }
-    if (const char* dp = std::getenv("TRELLIS_DUMP_DECMESH")) {   // pre-remesh decoded mesh (int V,F,verts,faces) for remesh A/B
+    const bool overlap = worker.valid();
+    if (!overlap) fill_decoded_holes(mesh);
+    if (const char* dp = std::getenv("TRELLIS_DUMP_DECMESH"); !overlap && dp) {   // pre-remesh decoded mesh (int V,F,verts,faces) for remesh A/B
         FILE* f = fopen(dp, "wb"); if (f) { int v=mesh.V(), fc=mesh.F();
             fwrite(&v,4,1,f); fwrite(&fc,4,1,f); fwrite(mesh.verts.data(),4,mesh.verts.size(),f); fwrite(mesh.faces.data(),4,mesh.faces.size(),f); fclose(f);
             printf("      [dump] pre-remesh mesh -> %s\n", dp); fflush(stdout); }
@@ -1621,7 +1774,6 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     vector<float> colors, pbr6, dual_pbr6;   // colors = base RGB (PLY); pbr6 = per-vertex [V*6] for UV bake
     const std::string retopo_dual_post=(retopo_run/"dual-high.post").string();
     const char* dual_pbr_path=cfg.retopo_dual_pbr ? retopo_dual_post.c_str() : std::getenv("TRELLIS_DUMP_DUAL_PBR_POST");
-    trellis::ShapeOut so_tex;                                    // res-512 tex-guide decode (mixed-res path)
     const vector<std::array<int,3>>* pbr_coords = &so.coords;    // coords/res the bake samples the PBR at
     int pbr_res = so.res;
     if (do_tex) {
@@ -1631,12 +1783,6 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         // the reference decoder: it produces the same skin at res-1024.) The res-512 decode never
         // resolves that layer, so its clean, coherent PBR baked onto the res-1024 mesh keeps the
         // geometry detail without the speckle. Auto: drop to 512 above ~9M voxels; --tex-res forces it.
-        constexpr int DENSE_TEX = 9000000;
-        const int tex_res = cfg.tex_res > 0 ? cfg.tex_res
-                          : (cascade && (int)so.coords.size() > DENSE_TEX ? 512 : RES);
-        // Pixal3D does not publish a res-512 texture flow; its texture stays at cascade resolution.
-        // Refine has no LR SLAT to drive the res-512 texture path: always texture at RES.
-        const bool mixed = cascade && tex_res != RES && !pix && !refine;
         if (refine && (cfg.tex_res > 0 && cfg.tex_res != RES))
             printf("      (--tex-res %d is not supported with --refine-mesh; texturing at res %d)\n", cfg.tex_res, RES);
         else if (refine && cascade && (int)so.coords.size() > DENSE_TEX)
@@ -1649,15 +1795,15 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         printf("[6/7] texture SLAT flow + PBR decode%s\n", mixed ? "  (res-512 texture on res-1024 mesh)" : "");
         dt_decode = now() - st_t; st_t = now();
 
-        if (mixed) {   // decode a res-512 shape (from the LR slat) to guide the res-512 tex decode
-            const double t_tg = now();
-            if (!shape_dec_live) {
-                shape_dec_reuse = trellis::Model::load(M + "/shape_dec.gguf", gpu);
-                shape_dec_live = true;
+        if (mixed) {
+            if (so_tex.subs.empty()) {
+                const double t_tg = now();
+                so_tex = trellis::shape_decode(shape_dec_reuse, lr_dn, coords, 512);
+                shape_dec_reuse.free();
+                dt_tex_guide = now() - t_tg;
+            } else {
+                printf("      [guide] reused res-512 upsample coordinates and masks\n");
             }
-            so_tex = trellis::shape_decode(shape_dec_reuse, lr_dn, coords, 512);
-            shape_dec_reuse.free(); shape_dec_live = false;
-            dt_tex_guide = now() - t_tg;
             pbr_coords = &so_tex.coords; pbr_res = so_tex.res;
             // The texture decoder needs only coords+subdivision masks from this
             // guide; its 7-channel shape features are dead weight from here on.
@@ -1688,11 +1834,12 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             vector<float> texlat;
 
             trellis::Model m = trellis::Model::load(tflow, gpu);
+            ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 64; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
             p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
             trellis::ProjCond pc;
             if (pix) pc = build_proj(tgrid, tS, tnaf, p.proj_ch, &tcoords);
-            trellis::DitRunner* run = trellis::make_sparse_runner(m, p, tcoords, tlc);
+            std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, tcoords, tlc));
             trellis::FlowFwd fwd = [&](const vector<float>& st, float ts, const trellis::FlowCond& c) {
                 vector<float> x64((size_t)64 * tN);
                 for (int n = 0; n < tN; ++n) {
@@ -1702,6 +1849,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                 return run->forward(x64, ts, c);
             };
             trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.tex_steps, cfg.steps); sp.guidance_strength=1.0f; sp.guidance_rescale=0.0f; sp.gi0=0.6f; sp.gi1=0.9f; sp.rescale_t=3.0f;
+            configure_sampler(sp, "TEX");
             printf("      [tex] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, tN); fflush(stdout);
             if (mv_on(4)) {
                 const int rr = blend.ref_norm() ? flow_model_resolution(tflow) : 0;
@@ -1713,16 +1861,17 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                              trellis::FlowCond(tcond, pix ? pc.proj.data()     : nullptr),
                              trellis::FlowCond(tneg,  nullptr), sp);  // [32,tN]
             }
-            delete run; m.free();
+            run.reset(); m.free();
             for (int n = 0; n < tN; ++n) for (int c = 0; c < 32; ++c) texlat[(size_t)c + 32*n] = texlat[(size_t)c + 32*n]*TEX_STD[c] + TEX_MEAN[c];
             trellis::Model decoder = trellis::Model::load(M + "/tex_dec.gguf", gpu);
+            ModelGuard decoder_guard{decoder};
             vector<float> pbr = trellis::tex_decode(decoder, texlat, tcoords, tsubs); decoder.free();
-            vector<float> decoded((size_t)Mv * 6);
+            if (pbr.size() != (size_t)Mv * 6) throw std::runtime_error("texture voxel count differs from guide");
             auto cl = [](float v){ return v < 0 ? 0.f : (v > 1 ? 1.f : v); };
             for (int i = 0; i < Mv; ++i)
                 for (int k = 0; k < 6; ++k)
-                    decoded[(size_t)i*6 + k] = cl(pbr[(size_t)k + 6*i] * 0.5f + 0.5f);
-            return decoded;
+                    pbr[(size_t)i*6 + k] = cl(pbr[(size_t)k + 6*i] * 0.5f + 0.5f);
+            return pbr;
         };
         const auto texture_rng = rng;
         pbr6 = decode_texture(mixed);
@@ -1737,8 +1886,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             dual_pbr6 = decode_texture(false);
             printf("      secondary PBR voxels=%zu @res%d\n", dual_pbr6.size()/6, so.res);
         }
-        // Texture decode has consumed the subdivision guides.  Release their
-        // backing storage before the raw 100M+ face mesh enters weld/hole/BVH.
+        // Neither the mesh worker nor the bake consumes subdivision guides.
         std::vector<std::vector<uint8_t>>().swap(so.subs);
         std::vector<std::vector<uint8_t>>().swap(so_tex.subs);
         // `colors` is per-VOXEL but consumed per-VERTEX (weld, vertex-color GLB, PLY),
@@ -1748,13 +1896,18 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         // mixed-res mode the correspondence never held at all (res-512 voxels vs
         // res-1024 vertices): drop the colors instead of reading out of bounds.
         // (Windows surfaced this as a silent crash at [7/7]; Linux read garbage.)
-        if (colors.size() != (size_t)mesh.V() * 3) {
-            if (pbr_res == so.res && colors.size() < (size_t)mesh.V() * 3)
-                colors.resize((size_t)mesh.V() * 3, 0.5f);
-            else
-                colors.clear();
-        }
+        const size_t vertices = overlap ? orig_mesh_V : (size_t)mesh.V();
+        if (pbr_res == so.res && colors.size() < vertices * 3)
+            colors.resize(vertices * 3, 0.5f);
         dt_tex = now() - st_t;
+        if (overlap) {
+            worker.get();
+            printf("%s  [post-time] cpu_bg=%.2fs (includes initial hole fill)\n", post.log.c_str(), post.cpu_bg);
+            fflush(stdout);
+            remap_weld_colors(colors, post, pbr_res == so.res);
+            std::vector<int32_t>().swap(post.kept);
+        }
+        if (colors.size() != (size_t)mesh.V() * 3) colors.clear();
     } else {
         dt_decode = now() - st_t;
     }
@@ -1777,5 +1930,5 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                                 so.res, dual_pbr_path, colors, cfg, pix,
                                 (refine && cfg.refine_restore) ? &refine_norm : nullptr,
                                 retopo_driver, retopo_run, run_seed, t0,
-                                /*allow_untextured_fallback=*/true);
+                                /*allow_untextured_fallback=*/true, overlap ? &post : nullptr);
 }

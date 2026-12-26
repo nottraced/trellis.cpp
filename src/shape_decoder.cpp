@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <string>
 #include <stdexcept>
+#include <utility>
 
 namespace trellis {
 using T = ggml_tensor;
@@ -147,8 +148,9 @@ static std::vector<float> decode_unet(const Model& m, const std::vector<float>& 
         }
         mem_probe("after ConvNeXt stage");
         const std::vector<uint8_t>* ext = guide_subs ? &(*guide_subs)[si] : nullptr;
-        C2SResult r = sparse_c2s(m, std::string("blocks.") + st.s + "." + std::to_string(st.c2si), h, st.C, coords, st.Cout, ext, &nbr);
-        if (subs_out) subs_out->push_back(r.subdiv);
+        C2SResult r = sparse_c2s(m, std::string("blocks.") + st.s + "." + std::to_string(st.c2si), h, st.C, coords, st.Cout, ext, &nbr,
+                                 coords_only && si == 3);
+        if (subs_out) subs_out->push_back(std::move(r.subdiv));
         h = std::move(r.feats); coords = std::move(r.coords); N = (int)coords.size();
         mem_probe("after c2s");
     }
@@ -169,6 +171,14 @@ std::vector<std::array<int,3>> shape_upsample(const Model& m, const std::vector<
     std::vector<std::array<int,3>> coords = coords0;
     decode_unet(m, latent, 7, coords, nullptr, nullptr, /*coords_only=*/true);
     return coords;
+}
+
+ShapeOut shape_upsample_with_subs(const Model& m, const std::vector<float>& latent,
+                                  const std::vector<std::array<int,3>>& coords0) {
+    ShapeOut guide;
+    guide.coords = coords0;
+    decode_unet(m, latent, 7, guide.coords, nullptr, &guide.subs, /*coords_only=*/true);
+    return guide;
 }
 
 std::vector<float> tex_decode(const Model& m, const std::vector<float>& tex_latent,

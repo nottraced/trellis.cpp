@@ -3,6 +3,7 @@
 #include "trellis_model.h"
 #include <cstdio>
 #include <cmath>
+#include <memory>
 #include <vector>
 #include <algorithm>
 
@@ -159,31 +160,39 @@ std::vector<float> preprocess_image(const std::string& path, int S) {
 }
 
 std::vector<unsigned char> birefnet_cutout(const std::string& path, const Model& bm, int gpu, int& sz) {
+    std::vector<float> logits;
+    return birefnet_cutout(path, [&]() -> const Model& { return bm; }, gpu, sz, logits);
+}
+
+std::vector<unsigned char> birefnet_cutout(const std::string& path, const std::function<const Model&()>& load,
+                                          int gpu, int& sz, std::vector<float>& logits) {
     int W, H, ch;
     unsigned char* img = stbi_load(path.c_str(), &W, &H, &ch, 4);
     if (!img) { fprintf(stderr, "birefnet_cutout: cannot load %s\n", path.c_str()); sz = 0; return {}; }
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> owned(img, stbi_image_free);
     // BiRefNet is evaluated at its fixed square size, but its matte is resized
     // back to the source dimensions before cropping. Applying it to the 1024x1024
     // inference image would permanently squash non-square inputs.
     const int R = 1024;
-    std::vector<unsigned char> r1024((size_t)R*R*4);
-    stbir_resize_uint8(img, W, H, 0, r1024.data(), R, R, 0, 4);
-    // ImageNet-normalized CHW for the matte
-    const float mean[3] = {0.485f,0.456f,0.406f}, std[3] = {0.229f,0.224f,0.225f};
-    std::vector<float> chw((size_t)3*R*R);
-    for (int c = 0; c < 3; ++c) for (int i = 0; i < R*R; ++i)
-        chw[(size_t)c*R*R + i] = (r1024[(size_t)i*4 + c] / 255.0f - mean[c]) / std[c];
-    std::vector<float> logits = birefnet_matte(bm, chw, gpu);   // [R*R]
+    if (logits.size() != (size_t)R*R) {
+        std::vector<unsigned char> r1024((size_t)R*R*4);
+        stbir_resize_uint8(img, W, H, 0, r1024.data(), R, R, 0, 4);
+        // ImageNet-normalized CHW for the matte
+        const float mean[3] = {0.485f,0.456f,0.406f}, std[3] = {0.229f,0.224f,0.225f};
+        std::vector<float> chw((size_t)3*R*R);
+        for (int c = 0; c < 3; ++c) for (int i = 0; i < R*R; ++i)
+            chw[(size_t)c*R*R + i] = (r1024[(size_t)i*4 + c] / 255.0f - mean[c]) / std[c];
+        logits = birefnet_matte(load(), chw, gpu);
+        if (logits.size() != (size_t)R*R) { sz = 0; return {}; }
+    }
     std::vector<float> alpha1024((size_t)R*R);
     for (size_t i = 0; i < alpha1024.size(); ++i) alpha1024[i] = 1.0f / (1.0f + std::exp(-logits[i]));
     std::vector<float> alpha((size_t)W*H);
     if (!stbir_resize_float(alpha1024.data(), R, R, 0, alpha.data(), W, H, 0, 1)) {
-        stbi_image_free(img);
         sz = 0;
         return {};
     }
     std::vector<unsigned char> crop = alpha_to_cutout(img, W, H, alpha, sz);
-    stbi_image_free(img);
     return crop;
 }
 

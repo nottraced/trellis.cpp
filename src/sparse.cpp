@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <thread>
+#include <utility>
 #include <unordered_map>
 #include <stdexcept>
 
@@ -561,7 +562,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                      const std::vector<float>& feats_in, int Cin,
                      const std::vector<std::array<int,3>>& coords, int Cout,
                      const std::vector<uint8_t>* ext_subdiv,
-                     const std::vector<int32_t>* ext_nbr) {
+                     const std::vector<int32_t>* ext_nbr, bool coords_only) {
     const int N = (int)coords.size();
     if (N == 0) throw std::runtime_error("c2s: empty input coordinate set in " + prefix);
     if (Cin <= 0 || Cout <= 0 || feats_in.size() != (size_t)Cin * N)
@@ -658,6 +659,9 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
     mstart[N] = (int32_t)gidx.size();
     const int M = (int)nc.size();
     if (M == 0) throw std::runtime_error("c2s: subdivision produced no active voxels in " + prefix);
+    // The final upsample needs only the thresholded to_subdiv projection. Neither
+    // conv1 nor conv2 feeds the mask, and no subsequent stage consumes these features.
+    if (coords_only) return { {}, std::move(nc), Cout, std::move(mask_used) };
     std::vector<int32_t> nnbr = build_neighbor_table(nc);
     if (getenv("TRELLIS_DBG_MEM"))
         fprintf(stderr, "      [c2s] %-22s N=%d -> M=%d | host nnbr=%.2f GB feats_in=%.2f GB out=%.2f GB\n",

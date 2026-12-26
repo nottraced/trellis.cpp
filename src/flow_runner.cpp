@@ -1,4 +1,6 @@
 #include "flow_runner.h"
+#include "trellis_args.h"
+#include "sha256.h"
 #include "trellis_model.h"
 #include "trellis_debug.h"
 #include "trellis_sched.h"
@@ -6,9 +8,16 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 
+#include <algorithm>
+#include <charconv>
+#include <new>
 #include <chrono>
+#include <sstream>
+#include <system_error>
+#include <utility>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <stdexcept>
 #if defined(_WIN32)
@@ -36,9 +45,112 @@ static void timestep_embedding(float t, std::vector<float>& out) {
     }
 }
 
+// The main graph always reads the same external addresses, including on backends
+// that capture graphs. Archive a condition only when switching away from it.
+// A single unguided view therefore needs one buffer and no device copies.
+struct DitRunner::Persistent {
+    struct Storage {
+        using Context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
+        using Buffer = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+        Context ctx{nullptr, ggml_free};
+        Buffer buffer{nullptr, ggml_backend_buffer_free};
+        explicit Storage(size_t n) {
+            ctx.reset(ggml_init({ggml_tensor_overhead() * (n + 4), nullptr, true}));
+            if (!ctx) throw std::bad_alloc();
+        }
+        bool allocate(ggml_backend_t backend) {
+            buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+            return !!buffer;
+        }
+    };
+    struct Slot : Storage {
+        std::vector<ggml_tensor*> tensors;
+        std::vector<float> cond;
+        explicit Slot(const CrossKV& kv) : Storage(kv.tensors.size()) {
+            for (auto* t : kv.tensors) tensors.push_back(ggml_dup_tensor(ctx.get(), t));
+        }
+    };
+
+    Storage live;
+    CrossKV kv;
+    GraphExec prep;
+    std::string active;
+    std::vector<float> active_cond;
+    std::map<std::string, std::unique_ptr<Slot>> saved;
+    bool full = false;
+
+    Persistent(const Model& m, int blocks)
+        : live(2 + 2 * blocks), kv{live.ctx.get(), nullptr, {}}, prep(m) {}
+
+    void select(ggml_backend_t backend, ggml_tensor* input, const float* cond) {
+        const size_t bytes = ggml_nbytes(input);
+        if (!active.empty() && active_cond.size() * sizeof(float) == bytes &&
+            std::memcmp(active_cond.data(), cond, bytes) == 0) return;
+        // Memoize the digest against an exact host snapshot. Hashing 16 MiB
+        // on every CFG switch would eat much of the saved projection time.
+        std::string key;
+        for (const auto& entry : saved) {
+            if (std::memcmp(entry.second->cond.data(), cond, bytes) == 0) {
+                key = entry.first;
+                break;
+            }
+        }
+        if (key.empty()) {
+            Sha256 hash;
+            hash.update(cond, bytes);
+            key = hash.finish();
+        }
+        if (!full && !active.empty() && saved.size() < kMaxViews + 1 && !saved.count(active)) {
+            size_t free_bytes = 0, total = 0;
+            if (auto* dev = ggml_backend_get_device(backend)) ggml_backend_dev_memory(dev, &free_bytes, &total);
+            const size_t need = ggml_backend_buffer_get_size(live.buffer.get());
+            auto slot = std::make_unique<Slot>(kv);
+            if ((total && free_bytes < need + 512ull * 1024 * 1024) || !slot->allocate(backend)) {
+                full = true; // keep serving existing entries, recompute other conditions
+            } else {
+                auto& dest = *saved.emplace(active, std::move(slot)).first->second;
+                dest.cond = std::move(active_cond);
+                for (size_t j = 0; j < kv.tensors.size(); ++j)
+                    ggml_backend_tensor_copy_async(backend, backend, kv.tensors[j], dest.tensors[j]);
+            }
+        }
+        active.clear();
+        const auto it = saved.find(key);
+        if (it != saved.end()) {
+            for (size_t j = 0; j < kv.tensors.size(); ++j)
+                ggml_backend_tensor_copy_async(backend, backend, it->second->tensors[j], kv.tensors[j]);
+        } else {
+            ggml_backend_tensor_set(input, cond, 0, bytes);
+            if (prep.compute(kv.graph, "dit.cross_kv") != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("DitRunner: cross-attention KV compute failed");
+        }
+        active_cond.assign(cond, cond + bytes / sizeof(float));
+        active = std::move(key);
+    }
+};
+
 DitRunner::DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
                      const std::vector<float>& rcos, const std::vector<float>& rsin)
     : m_(m), p_(p), N_(N), Lc_(n_cond) {
+    const char* disable = std::getenv("TRELLIS_NO_KV_CACHE");
+    const bool cache = !m.sched && !(disable && *disable && *disable != '0');
+    if (!build(cache)) {
+        if (!cache) throw std::runtime_error("DitRunner: alloc failed");
+        fprintf(stderr, "      [dit] persistent allocation failed, retrying uncached\n");
+        exec_.reset();
+        persistent_.reset();
+        inter_.clear();
+        if (!build(false)) throw std::runtime_error("DitRunner: alloc failed");
+    }
+    if (persistent_) {
+        ggml_backend_tensor_set(gcos_, rcos.data(), 0, rcos.size() * sizeof(float));
+        ggml_backend_tensor_set(gsin_, rsin.data(), 0, rsin.size() * sizeof(float));
+    } else {
+        rcos_ = rcos; rsin_ = rsin;  // gallocr may reuse input buffers across runs
+    }
+}
+
+bool DitRunner::build(bool cache) {
     const int half = p_.head_dim / 2;
     // Query-chunked FlashAttention creates several small mask/FA nodes per attention instead
     // of one giant quadratic mask. Give the graph generous HOST metadata headroom; this does
@@ -46,7 +158,19 @@ DitRunner::DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
     static constexpr size_t kDitGraphNodes = 65536;
     size_t meta = ggml_tensor_overhead() * kDitGraphNodes +
                   ggml_graph_overhead_custom(kDitGraphNodes, false) + (1 << 20);
-    ctx_ = ggml_init({ meta, nullptr, true });
+    constexpr size_t prep_nodes = 8192;
+    if (cache) meta += ggml_graph_overhead_custom(prep_nodes, false);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ meta, nullptr, true }), ggml_free);
+    if (!ctx) return false;
+    ctx_ = ctx.get();
+    CrossKV* kv = nullptr;
+    if (cache) {
+        persistent_ = std::make_unique<Persistent>(m_, p_.n_blocks);
+        if (!g_no_fa && Lc_ >= 256 && p_.n_blocks > 0) {
+            kv = &persistent_->kv;
+            kv->graph = ggml_new_graph_custom(ctx_, prep_nodes, false);
+        }
+    }
     gh0_  = ggml_new_tensor_2d(ctx_, GGML_TYPE_F32, p_.in_ch, N_);   ggml_set_input(gh0_);
     gtf_  = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, 256);            ggml_set_input(gtf_);
     gcond_= ggml_new_tensor_2d(ctx_, GGML_TYPE_F32, p_.d_cond, Lc_); ggml_set_input(gcond_);
@@ -54,12 +178,13 @@ DitRunner::DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
         if (p_.proj_ch <= 0) throw std::runtime_error("DitRunner: proj mode needs proj_ch");
         gproj_ = ggml_new_tensor_2d(ctx_, GGML_TYPE_F32, p_.proj_ch, N_); ggml_set_input(gproj_);
     }
-    gcos_ = ggml_new_tensor_4d(ctx_, GGML_TYPE_F32, 1, half, 1, N_); ggml_set_input(gcos_);
-    gsin_ = ggml_new_tensor_4d(ctx_, GGML_TYPE_F32, 1, half, 1, N_); ggml_set_input(gsin_);
+    auto* rope_ctx = cache ? persistent_->live.ctx.get() : ctx_;
+    gcos_ = ggml_new_tensor_4d(rope_ctx, GGML_TYPE_F32, 1, half, 1, N_); ggml_set_input(gcos_);
+    gsin_ = ggml_new_tensor_4d(rope_ctx, GGML_TYPE_F32, 1, half, 1, N_); ggml_set_input(gsin_);
     dbg_nan_ = std::getenv("TRELLIS_DBG_NAN") != nullptr;
     {
         ScopedTimer _t("dit.build_graph");
-        gout_ = build_dit_dense(ctx_, m_, p_, gh0_, gtf_, gcond_, gproj_, gcos_, gsin_, dbg_nan_ ? &inter_ : nullptr);
+        gout_ = build_dit_dense(ctx_, m_, p_, gh0_, gtf_, gcond_, gproj_, gcos_, gsin_, dbg_nan_ ? &inter_ : nullptr, kv);
         g_ = ggml_new_graph_custom(ctx_, kDitGraphNodes, false);
         ggml_build_forward_expand(g_, gout_);
         ggml_set_output(gout_);
@@ -68,37 +193,40 @@ DitRunner::DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
     log_graph("dit.graph", g_);
     {
         ScopedTimer _t("dit.alloc_graph");
+        if (cache && !persistent_->live.allocate(m_.backend)) return false;
+        if (kv && !persistent_->prep.alloc(kv->graph)) return false;
         exec_ = std::make_unique<GraphExec>(m_);
-        if (!exec_->alloc(g_)) {
-            exec_.reset();
-            ggml_free(ctx_); ctx_ = nullptr;
-            throw std::runtime_error("DitRunner: alloc failed");
-        }
+        if (!exec_->alloc(g_)) return false;
     }
     if (getenv("TRELLIS_DBG_ALLOC"))
         fprintf(stderr, "      [dit-alloc] N=%d nodes=%d buffer = %.2f GB\n",
                 N_, ggml_graph_n_nodes(g_), exec_->buffer_size() / 1e9);
-    rcos_ = rcos; rsin_ = rsin;   // keep; re-upload each forward (gallocr reuses input buffers across runs)
+    ctx.release();
+    return true;
 }
 
 DitRunner::~DitRunner() {
     exec_.reset();
-    if (ctx_)   ggml_free(ctx_);
+    persistent_.reset();
+    if (ctx_) ggml_free(ctx_);
 }
 
 std::vector<float> DitRunner::forward(const std::vector<float>& xt, float t_scaled, const FlowCond& c) {
     std::vector<float> tf; timestep_embedding(t_scaled, tf);
     ggml_backend_tensor_set(gh0_,  xt.data(), 0, xt.size() * 4);
     ggml_backend_tensor_set(gtf_,  tf.data(), 0, tf.size() * 4);
-    ggml_backend_tensor_set(gcond_, c.cond,   0, (size_t)p_.d_cond * Lc_ * 4);
+    if (persistent_ && persistent_->kv.graph) persistent_->select(m_.backend, gcond_, c.cond);
+    else ggml_backend_tensor_set(gcond_, c.cond, 0, ggml_nbytes(gcond_));
     if (gproj_) {
         const size_t nb = (size_t)p_.proj_ch * N_ * 4;
         // Re-written every forward: gallocr may hand the same buffer to both CFG branches.
         if (c.proj) ggml_backend_tensor_set(gproj_, c.proj, 0, nb);
         else        ggml_backend_tensor_memset(gproj_, 0, 0, nb);
     }
-    ggml_backend_tensor_set(gcos_, rcos_.data(), 0, rcos_.size() * 4);   // re-upload (buffers reused across runs)
-    ggml_backend_tensor_set(gsin_, rsin_.data(), 0, rsin_.size() * 4);
+    if (!persistent_) {
+        ggml_backend_tensor_set(gcos_, rcos_.data(), 0, rcos_.size() * sizeof(float));
+        ggml_backend_tensor_set(gsin_, rsin_.data(), 0, rsin_.size() * sizeof(float));
+    }
     if (exec_->compute(g_, "dit.forward") != GGML_STATUS_SUCCESS)
         throw std::runtime_error("DitRunner: compute failed");
     std::vector<float> outv;
@@ -246,9 +374,27 @@ static void guided_velocity(const FlowFwd& fwd, const std::vector<float>& sample
     }
 }
 
+static std::vector<bool> parse_skip_schedule(const SamplerParams& sp) {
+    std::vector<bool> skip(sp.steps, false);
+    if (sp.skip_schedule == "every2") {
+        for (int i = 3; i < sp.steps - 1; i += 2) skip[i] = true;
+    } else {
+        std::istringstream input(sp.skip_schedule);
+        std::string item;
+        while (std::getline(input, item, ',')) {
+            int i = -1;
+            const auto result = std::from_chars(item.data(), item.data() + item.size(), i);
+            if (result.ec != std::errc{} || result.ptr != item.data() + item.size() || i < 2 || i >= sp.steps - 1)
+                fprintf(stderr, "[flow] ignoring invalid or protected skip step '%s'\n", item.c_str());
+            else skip[i] = true;
+        }
+    }
+    return skip;
+}
+
 // The Euler loop shared by the single- and multi-view samplers: timestep schedule, guidance
 // interval, safety net, progress, trace. `velocity` fills `pred` for one step.
-using StepVelocity = std::function<void(const std::vector<float>& sample, float t, float gs,
+using StepVelocity = std::function<void(int i, bool refresh_neg, const std::vector<float>& sample, float t, float gs,
                                         std::vector<float>& pred, int& n_fwd)>;
 static std::vector<float> euler_loop(std::vector<float> sample, const SamplerParams& sp,
                                      std::vector<std::vector<float>>* trace, int n_views,
@@ -259,7 +405,14 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
         float t = 1.0f - (float)i / sp.steps;
         ts[i] = sp.rescale_t * t / (1.0f + (sp.rescale_t - 1.0f) * t);
     }
-    std::vector<float> pred(Nst);
+    const auto skip = parse_skip_schedule(sp);
+    const int skipped = (int)std::count(skip.begin(), skip.end(), true);
+    std::vector<float> pred(Nst), v1, v2;
+    float t1 = 0, t2 = 0;
+    int guided = 0;
+    auto guidance = [&](int i) {
+        return sp.gi0 <= ts[i] && ts[i] <= sp.gi1 ? sp.guidance_strength : 1.0f;
+    };
     static const bool dbg_step = std::getenv("TRELLIS_DBG_STEP") != nullptr;
     static const bool no_fix   = std::getenv("TRELLIS_NOFIX") != nullptr;  // robustness guards ON by default
     const auto tflow0 = std::chrono::steady_clock::now();
@@ -288,8 +441,25 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
     progress(0);
     for (int i = 0; i < sp.steps; ++i) {
         const float t = ts[i], tprev = ts[i + 1];
-        const float gs = (sp.gi0 <= t && t <= sp.gi1) ? sp.guidance_strength : 1.0f;
-        velocity(sample, t, gs, pred, n_fwd);
+        const float gs = guidance(i);
+        if (skip[i]) {
+            pred = v1;
+            if (sp.extrap_mode == ExtrapMode::Linear && !v2.empty() && std::fabs(t1 - t2) >= 1e-6f) {
+                const float ratio = std::clamp((t - t1) / (t1 - t2), 0.0f, 1.5f);
+                for (size_t k = 0; k < Nst; ++k) pred[k] += (v1[k] - v2[k]) * ratio;
+            }
+        } else {
+            // Count computed guided steps only. Refresh at the last usable point
+            // of the guidance interval even if the remaining guided steps are skipped.
+            bool refresh = true;
+            if (gs != 1.0f && sp.neg_stride > 1) {
+                int next = i + 1;
+                while (next < sp.steps && skip[next]) ++next;
+                refresh = guided % sp.neg_stride == 0 || next == sp.steps || guidance(next) == 1.0f;
+                ++guided;
+            }
+            velocity(i, refresh, sample, t, gs, pred, n_fwd);
+        }
         // Safety net: never integrate a non-finite velocity (one poisoned tap would spread to the
         // whole latent on the next attention). A no-op when everything is finite.
         if (!no_fix) for (size_t k = 0; k < Nst; ++k) if (!std::isfinite(pred[k])) pred[k] = 0.0f;
@@ -299,11 +469,18 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
             if (tty) printf("\n");
             fprintf(stderr, "      [flow-step %2d] t=%.3f gs=%.1f  pred[nan=%zu max=%.3g]  sample[nan=%zu max=%.3g]\n", i, t, gs, pb, pm, sb, sm2); }
         if (trace) trace->push_back(sample);
+        if (skipped && !skip[i]) {
+            t2 = t1; t1 = t;
+            v2.swap(v1); v1.swap(pred);
+        }
     }
     if (tty) printf("\n");
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tflow0).count();
-    if (n_views > 1) printf("      [flow] %d steps, %d forwards, %d views, %.1fs\n", sp.steps, n_fwd, n_views, secs);
-    else             printf("      [flow] %d steps, %d forwards, %.1fs\n", sp.steps, n_fwd, secs);
+    printf("      [flow] %d steps", sp.steps);
+    if (skipped) printf(" (%d computed, %d skipped)", sp.steps - skipped, skipped);
+    printf(", %d forwards", n_fwd);
+    if (n_views > 1) printf(", %d views", n_views);
+    printf(", %.1fs\n", secs);
     fflush(stdout);
     return sample;
 }
@@ -311,9 +488,12 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
 std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
                                const FlowCond& cond, const FlowCond& neg_cond, const SamplerParams& sp,
                                std::vector<std::vector<float>>* trace) {
+    std::vector<float> neg;
     return euler_loop(std::move(sample), sp, trace, 1,
-        [&](const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
-            guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, nullptr, pred, nullptr, n_fwd);
+        [&](int, bool refresh, const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
+            const bool reuse = !refresh && neg.size() == x.size();
+            guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, reuse ? &neg : nullptr, pred,
+                            sp.neg_stride > 1 ? &neg : nullptr, n_fwd);
         });
 }
 
@@ -330,22 +510,43 @@ std::vector<float> sample_flow_mv(const FlowFwd& fwd, std::vector<float> sample,
     const size_t Nst = sample.size();
     const size_t N = (size_t)mv.n_tok;
     const size_t C = Nst / N;
-    std::vector<float> view_pred, neg;
+    const bool alternate = sp.steps > 4 && sp.mv_stride >= 2;
+    const bool reuse = alternate && !sp.mv_renorm;
+    std::vector<std::vector<float>> last(reuse ? V : 0);
+    std::vector<float> scratch, neg, mass;
     return euler_loop(std::move(sample), sp, trace, V,
-        [&](const std::vector<float>& x, float t, float gs, std::vector<float>& acc, int& n_fwd) {
-            // Every view's negative is the same zero tensor at the same (x_t, t): one forward
-            // serves all of them, so a guided step costs V+1 forwards instead of 2V.
+        [&](int i, bool refresh, const std::vector<float>& x, float t, float gs, std::vector<float>& acc, int& n_fwd) {
+            // One shared negative, including for gs=0 where no positive is evaluated.
             const bool need_neg = gs != 1.0f;
-            if (need_neg) { neg = fwd(x, 1000.0f * t, mv.neg); ++n_fwd; }
+            if (need_neg && (refresh || neg.size() != x.size())) {
+                neg = fwd(x, 1000.0f * t, mv.neg);
+                ++n_fwd;
+            }
+            const bool middle = alternate && i >= 2 && i < sp.steps - 2;
+            // A stride larger than V can select no views. In renorm mode use
+            // all views on those steps, as an empty blend has no normalizer.
+            const bool partial = middle && gs != 0.0f && (reuse || i % sp.mv_stride < V);
+            const bool renorm = partial && sp.mv_renorm;
+            int active = 0;
+            if (renorm) {
+                mass.assign(N, 0.0f);
+                for (int v = 0; v < V; ++v) {
+                    if (v % sp.mv_stride != i % sp.mv_stride) continue;
+                    ++active;
+                    for (size_t n = 0; n < N; ++n) mass[n] += mv.weights[(size_t)v * N + n];
+                }
+            }
             acc.assign(Nst, 0.0f);
             for (int v = 0; v < V; ++v) {
-                guided_velocity(fwd, x, t, gs, mv.cond[(size_t)v], mv.neg, sp,
-                                need_neg ? &neg : nullptr, view_pred, nullptr, n_fwd);
-                // Per-view safety net, so one bad view cannot poison the blend.
-                if (!no_fix) for (float& p : view_pred) if (!std::isfinite(p)) p = 0.0f;
+                auto& view_pred = reuse ? last[v] : scratch;
+                if (!partial || i % sp.mv_stride == v % sp.mv_stride) {
+                    guided_velocity(fwd, x, t, gs, mv.cond[(size_t)v], mv.neg, sp,
+                                    need_neg ? &neg : nullptr, view_pred, nullptr, n_fwd);
+                    if (!no_fix) for (float& p : view_pred) if (!std::isfinite(p)) p = 0.0f;
+                } else if (renorm) continue;
                 const float* w = mv.weights + (size_t)v * N;
                 for (size_t n = 0; n < N; ++n) {
-                    const float wn = w[n];
+                    const float wn = !renorm ? w[n] : (mass[n] > 0 ? w[n] / mass[n] : 1.0f / active);
                     float* a = acc.data() + n * C;
                     const float* p = view_pred.data() + n * C;
                     for (size_t c = 0; c < C; ++c) a[c] += p[c] * wn;

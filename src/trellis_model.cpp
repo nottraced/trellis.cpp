@@ -450,6 +450,11 @@ std::vector<float> tensor_to_f32(ggml_tensor* t) {
     const int64_t ne = ggml_nelements(t);
     std::vector<float> out(ne);
     const size_t nbytes = ggml_nbytes(t);
+    if (t->type == GGML_TYPE_F32 && nbytes == out.size() * sizeof(float)) {
+        // Decoder feature tables can be GiBs. Read directly into the returned vector.
+        ggml_backend_tensor_get(t, out.data(), 0, nbytes);
+        return out;
+    }
     std::vector<uint8_t> raw(nbytes);
     ggml_backend_tensor_get(t, raw.data(), 0, nbytes);
     if (t->type == GGML_TYPE_F32) {

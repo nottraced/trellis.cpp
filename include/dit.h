@@ -2,7 +2,9 @@
 #pragma once
 #include <map>
 #include <string>
+#include <vector>
 
+struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
 
@@ -30,8 +32,16 @@ struct DiTParams {
     int   proj_ch      = 0;       // proj_in_channels: 1024 bare, 2048 with the NAF branch
 };
 
-// Build the dense SS-flow forward graph (B=1). All input tensors live in `gctx`
-// and must be flagged ggml_set_input by the caller; weights come from `m`.
+// Optional split point for FA cross-attention. The preparation graph writes
+// to external leaves, which remain read-only in the main graph.
+struct CrossKV {
+    ggml_context* storage;
+    ggml_cgraph* graph;
+    std::vector<ggml_tensor*> tensors;
+};
+
+// Build the dense SS-flow forward graph (B=1). The caller flags graph
+// inputs with ggml_set_input and owns persistent tensors. Weights come from m.
 //   h0   : [in_ch, L]          patchified input (channel-major)
 //   tfreq: [256]               sinusoidal timestep embedding (host-computed)
 //   cond : [d_cond, Lc]        conditioning tokens
@@ -41,6 +51,7 @@ struct DiTParams {
 ggml_tensor* build_dit_dense(ggml_context* gctx, const Model& m, const DiTParams& p,
                              ggml_tensor* h0, ggml_tensor* tfreq, ggml_tensor* cond,
                              ggml_tensor* proj, ggml_tensor* cos, ggml_tensor* sin,
-                             std::map<std::string, ggml_tensor*>* inter = nullptr);
+                             std::map<std::string, ggml_tensor*>* inter = nullptr,
+                             CrossKV* kv = nullptr);
 
 } // namespace trellis

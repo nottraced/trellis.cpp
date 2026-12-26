@@ -1,5 +1,7 @@
+#include "post_log.h"
 #include "tri_bvh.h"
 #include <algorithm>
+#include <future>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -138,9 +140,9 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
                                  (double)F * sizeof(int32_t) +
                                  (double)F * 3.0 * sizeof(float) +
                                  (double)F * 6.0 * sizeof(float)) / (1024.0*1024.0*1024.0);
-        printf("  [bvh-mem] F=%lld nodes=%zu build-working~%.2f GiB\n",
+        post_log::print("  [bvh-mem] F=%lld nodes=%zu build-working~%.2f GiB\n",
                (long long)F, node_need, work_gib);
-        fflush(stdout);
+        post_log::flush();
     }
 
     struct Span { int32_t node, begin, end, depth; };
@@ -246,16 +248,16 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
         if (nt <= 1) {
             for (size_t k = 0; k < tasks.size(); ++k) build_task(k);
         } else {
-            std::vector<std::thread> pool;
+            std::vector<std::future<void>> pool;
             pool.reserve(tasks.size());
             for (size_t k = 0; k < tasks.size(); ++k) {
                 try {
-                    pool.emplace_back(build_task, k);
+                    pool.push_back(std::async(std::launch::async, build_task, k));
                 } catch (const std::system_error&) {
                     build_task(k);
                 }
             }
-            for (auto& th : pool) th.join();
+            for (auto& th : pool) th.get();
         }
     }
     return t;

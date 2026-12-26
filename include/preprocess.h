@@ -1,6 +1,7 @@
 // Image preprocessing for TRELLIS.2: load -> white-bg removal -> square crop ->
 // premultiply on black -> resize -> ImageNet normalize -> [3,S,S] torch CHW.
 #pragma once
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -21,6 +22,9 @@ bool image_has_alpha(const std::string& path);
 // bbox-crop and premultiply -> square RGBA uint8 cutout
 // (size returned in `sz`). bm = loaded birefnet model, gpu = device for the deform kernel.
 std::vector<unsigned char> birefnet_cutout(const std::string& path, const Model& bm, int gpu, int& sz);
+// A populated logits buffer skips inference and model loading; a miss fills the buffer.
+std::vector<unsigned char> birefnet_cutout(const std::string& path, const std::function<const Model&()>& load,
+                                          int gpu, int& sz, std::vector<float>& logits);
 // Resize a square RGB/RGBA-uint8 cutout to SxS, ImageNet-normalize -> [3,S,S] torch CHW.
 std::vector<float> normalize_cutout(const std::vector<unsigned char>& rgb, int sz, int S);
 

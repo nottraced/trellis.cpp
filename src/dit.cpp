@@ -65,7 +65,9 @@ static T* rms_gamma(ggml_context* c, T* x, T* gamma, float eps) {
 // concat launches one kernel per ne[3] slice, so the old concat over the [2,half,nh,L] pair tensor
 // fired L (token-count) dispatches per call -> ~30M concat launches over a flow. q/k are F32 here
 // (mul_mat output), which ggml_set_rows requires. Even/odd row indices come from ggml_arange.
-static T* apply_rope(ggml_context* c, T* x, T* cos, T* sin) {
+struct RopeIndices { T* even; T* odd; };
+
+static T* apply_rope(ggml_context* c, T* x, T* cos, T* sin, const RopeIndices& rows) {
     const int64_t hd = x->ne[0], nh = x->ne[1], L = x->ne[2];
     const int64_t half = hd / 2;
     T* x5 = ggml_reshape_4d(c, x, 2, half, nh, L);              // [2, half, nh, L]
@@ -73,11 +75,9 @@ static T* apply_rope(ggml_context* c, T* x, T* cos, T* sin) {
     T* x1 = ggml_cont(c, ggml_view_4d(c, x5, 1, half, nh, L, x5->nb[1], x5->nb[2], x5->nb[3], x5->nb[0])); // odd
     T* ev = ggml_sub(c, ggml_mul(c, x0, cos), ggml_mul(c, x1, sin));   // [1,half,nh,L] rotated even
     T* od = ggml_add(c, ggml_mul(c, x1, cos), ggml_mul(c, x0, sin));   // [1,half,nh,L] rotated odd
-    T* ce = ggml_cast(c, ggml_arange(c, 0.0f, (float)hd, 2.0f), GGML_TYPE_I32);  // [0,2,..,hd-2]
-    T* co = ggml_cast(c, ggml_arange(c, 1.0f, (float)hd, 2.0f), GGML_TYPE_I32);  // [1,3,..,hd-1]
     T* out = ggml_scale(c, ggml_reshape_4d(c, x, 1, hd, nh, L), 0.0f);  // allocated [1,hd,nh,L] scratch
-    out = ggml_set_rows(c, out, ev, ce);
-    out = ggml_set_rows(c, out, od, co);
+    out = ggml_set_rows(c, out, ev, rows.even);
+    out = ggml_set_rows(c, out, od, rows.odd);
     return ggml_reshape_3d(c, out, hd, nh, L);
 }
 
@@ -113,7 +113,7 @@ static bool model_backend_is_htp(const Model& m) {
 }
 
 static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
-               int d_model, T* mask = nullptr) {
+               int d_model, T* mask = nullptr, CrossKV* cache = nullptr) {
     const float scale = 1.0f / std::sqrt((float)q->ne[0]);
     // FlashAttention: a fused, tiled SDPA that never materialises the [Lk,Lq,nh] score
     // matrix — O(N) memory instead of O(N^2). That score buffer is exactly what OOMs the
@@ -175,7 +175,16 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
             T* p = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));   // [hd, Lk, nh] F32
             const int64_t pad = (KQ_STRIDE - (p->ne[1] % KQ_STRIDE)) % KQ_STRIDE;
             if (pad) p = ggml_pad(c, p, 0, (int)pad, 0, 0);        // zero-pad key dim
-            return ggml_cast(c, p, kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16);
+            const auto type = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+            if (!cache) return ggml_cast(c, p, type);
+            // ggml_cast is GGML_OP_CPY. Direct that same conversion into a
+            // persistent destination instead of a temporary in the main graph.
+            T* dst = ggml_new_tensor_3d(cache->storage, type, p->ne[0], p->ne[1], p->ne[2]);
+            T* write = ggml_cpy(c, p, dst);
+            ggml_set_output(write);
+            ggml_build_forward_expand(cache->graph, write);
+            cache->tensors.push_back(dst);
+            return dst;
         };
         T* qf = ggml_cont(c, ggml_permute(c, q, 0, 2, 1, 3));  // [hd, Lq, nh]
         if (qf->type != GGML_TYPE_F32) qf = ggml_cast(c, qf, GGML_TYPE_F32);
@@ -301,7 +310,7 @@ static T* gamma32(ggml_context* c, const Model& m, const std::string& key) {
 }
 
 static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T* h,
-                    T* cos, T* sin, const DiTParams& p, T* mask = nullptr) {
+                    T* cos, T* sin, const DiTParams& p, const RopeIndices& rows, T* mask) {
     const int hd = p.head_dim, nh = p.n_heads;
     const int64_t L = h->ne[1];
     T* qkv = lin(c, m, pre + ".to_qkv", h);                     // [3*d_model, L]
@@ -313,13 +322,13 @@ static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T* 
     T* q = pick(0); T* k = pick(1); T* v = pick(2);
     q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
     k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
-    q = apply_rope(c, q, cos, sin);
-    k = apply_rope(c, k, cos, sin);
+    q = apply_rope(c, q, cos, sin, rows);
+    k = apply_rope(c, k, cos, sin, rows);
     return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, mask));
 }
 
 static T* cross_attn(ggml_context* c, const Model& m, const std::string& pre, T* h, T* cond,
-                     const DiTParams& p, T* mask = nullptr) {
+                     const DiTParams& p, T* mask, CrossKV* cache) {
     const int hd = p.head_dim, nh = p.n_heads;
     const int64_t L = h->ne[1], Lc = cond->ne[1];
     T* q = lin(c, m, pre + ".to_q", h);
@@ -333,7 +342,7 @@ static T* cross_attn(ggml_context* c, const Model& m, const std::string& pre, T*
     T* k = pick(0); T* v = pick(1);
     q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
     k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
-    return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, mask));
+    return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, mask, cache));
 }
 
 // x*(1+scale)+shift, scale/shift: [d_model] broadcast over L
@@ -342,8 +351,8 @@ static T* modulate(ggml_context* c, T* x, T* scale, T* shift) {
 }
 
 static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T* proj,
-                T* cos, T* sin, const DiTParams& p, std::map<std::string, T*>* inter = nullptr,
-                T* self_mask = nullptr, T* cross_mask = nullptr) {
+                T* cos, T* sin, const DiTParams& p, std::map<std::string, T*>* inter,
+                const RopeIndices& rows, T* self_mask, T* cross_mask, CrossKV* cache) {
     const std::string b = "blocks." + std::to_string(i);
     const int dm = p.d_model;
     auto dbg = [&](const char* n, T* t) { if (inter && i == 0) { (*inter)[n] = t; ggml_set_name(t, n); } return t; };
@@ -354,7 +363,7 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
 
     T* hh = layernorm(c, h, p.ln_eps);
     hh = modulate(c, hh, scale_msa, shift_msa);
-    hh = self_attn(c, m, b + ".self_attn", hh, cos, sin, p, self_mask);
+    hh = self_attn(c, m, b + ".self_attn", hh, cos, sin, p, rows, self_mask);
     dbg("blk0_msa", hh);
     h = ggml_add(c, h, ggml_mul(c, hh, gate_msa));
 
@@ -363,10 +372,10 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
         // ProjectAttention: cross_attn_block(h, global_tokens) + proj_linear(view_aligned).
         // The sum REPLACES the cross-attention output as the residual branch (both the dense
         // and the sparse Pixal3D modules do exactly this), so the add below is unchanged.
-        hh = cross_attn(c, m, b + ".cross_attn.cross_attn_block", hh, cond, p, cross_mask);
+        hh = cross_attn(c, m, b + ".cross_attn.cross_attn_block", hh, cond, p, cross_mask, cache);
         hh = ggml_add(c, hh, lin(c, m, b + ".cross_attn.proj_linear", proj));
     } else {
-        hh = cross_attn(c, m, b + ".cross_attn", hh, cond, p, cross_mask);
+        hh = cross_attn(c, m, b + ".cross_attn", hh, cond, p, cross_mask, cache);
     }
     dbg("blk0_cross", hh);
     h = ggml_add(c, h, hh);
@@ -383,7 +392,7 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
 
 ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p,
                              T* h0, T* tfreq, T* cond, T* proj, T* cos, T* sin,
-                             std::map<std::string, T*>* inter) {
+                             std::map<std::string, T*>* inter, CrossKV* cache) {
     g_cast_f32 = p.cast_f32;
     if (p.proj_mode && !proj) throw std::runtime_error("build_dit_dense: proj mode needs a proj input");
     auto keep = [&](const char* n, T* t) { if (inter) (*inter)[n] = t; ggml_set_name(t, n); return t; };
@@ -397,11 +406,24 @@ ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p
     T* mod = lin(c, m, "adaLN_modulation.1", ggml_silu(c, te));// [6*d_model]
     keep("t_emb_mod", mod);
 
-    // FlashAttention padding masks used to be built once at full [Lk_pad,Lq_pad] size.
-    // That becomes a 2.75 GB single tensor at 37,017 tokens. sdpa() now creates an identical
-    // mask per QUERY CHUNK, so there is deliberately no full-flow mask tensor here.
+    // All blocks use the same head dimension. Reuse the two tiny index vectors,
+    // and share small masks only. Large/chunked masks must stay short-lived.
+    const float hd = (float)p.head_dim;
+    const RopeIndices rows{
+        ggml_cast(c, ggml_arange(c, 0.0f, hd, 2.0f), GGML_TYPE_I32),
+        ggml_cast(c, ggml_arange(c, 1.0f, hd, 2.0f), GGML_TYPE_I32)
+    };
+    const int64_t L = h0->ne[1];
+    auto small_mask = [&](int64_t keys) -> T* {
+        if (g_no_fa || keys < 256 || std::getenv("TRELLIS_FA_NOMASK") ||
+            std::getenv("TRELLIS_FA_MASK_CHUNK_MB")) return nullptr;
+        const int64_t bytes = ((keys + 255) / 256 * 256) * ((L + 63) / 64 * 64) * 2;
+        return bytes <= 16 * 1024 * 1024 ? build_pad_mask(c, keys, L) : nullptr;
+    };
+    T* self_mask = small_mask(L);
+    T* cross_mask = small_mask(cond->ne[1]);
     for (int i = 0; i < p.n_blocks; ++i) {
-        h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, nullptr, nullptr);
+        h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, rows, self_mask, cross_mask, cache);
         if (i == 0) keep("after_block0", h);
         if (i == 1) keep("after_block1", h);
         if (i == p.n_blocks - 1) keep("after_block29", h);

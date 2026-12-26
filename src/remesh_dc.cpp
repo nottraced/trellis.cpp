@@ -1,3 +1,4 @@
+#include "post_log.h"
 #include "flat_u64_map.h"
 #include "remesh_dc.h"
 #include "tri_bvh.h"
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -36,16 +38,18 @@ inline uint64_t key3(int x, int y, int z) {
            (uint64_t)(uint32_t)(z & 0x1FFFFF);
 }
 
+// Future destruction joins even if another launch or a large allocation
+// throws. get() propagates child errors to the caller (possibly the mesh worker).
 void parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
     const int nt = std::max(1u, std::thread::hardware_concurrency());
-    std::vector<std::thread> ts;
+    std::vector<std::future<void>> ts;
     const int64_t chunk = (n + nt - 1) / nt;
     for (int t = 0; t < nt; ++t) {
         const int64_t b = t * chunk, e = std::min(n, b + chunk);
         if (b >= e) break;
-        ts.emplace_back(fn, b, e);
+        ts.push_back(std::async(std::launch::async, fn, b, e));
     }
-    for (auto& t : ts) t.join();
+    for (auto& t : ts) t.get();
 }
 
 }  // namespace
@@ -96,18 +100,18 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         const int mem_workers = bytes_per_part ? (int)std::max<size_t>(1, parts_budget / bytes_per_part) : hw;
         const int nt = std::max(1, std::min(hw, mem_workers));
         if (nt < hw) {
-            printf("  [remesh-mem] candidate bitset %.1f MiB/worker, workers %d->%d\n",
+            post_log::print("  [remesh-mem] candidate bitset %.1f MiB/worker, workers %d->%d\n",
                    bytes_per_part / (1024.0*1024.0), hw, nt);
-            fflush(stdout);
+            post_log::flush();
         }
         parts.assign(nt, {});
-        std::vector<std::thread> ts;
+        std::vector<std::future<void>> ts;
         const int chunk = (F + nt - 1) / nt;
         for (int t = 0; t < nt; ++t) {
             const int b = t * chunk, e = std::min(F, b + chunk);
             if (b >= e) break;
             parts[t].assign(cand.size(), 0);
-            ts.emplace_back([&, t, b, e]() {
+            ts.push_back(std::async(std::launch::async, [&, t, b, e]() {
                 auto& bits = parts[t];
                 auto setb = [&bits, res](int x, int y, int z) {
                     const int64_t i = ((int64_t)x * res + y) * res + z;
@@ -131,9 +135,9 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
                         for (int y = c0[1]; y <= c1[1]; ++y)
                             for (int z = c0[2]; z <= c1[2]; ++z) setb(x, y, z);
                 }
-            });
+            }));
         }
-        for (auto& th : ts) th.join();
+        for (auto& th : ts) th.get();
         for (auto& bits : parts)
             if (!bits.empty())
                 for (size_t i = 0; i < cand.size(); ++i) cand[i] |= bits[i];
@@ -293,9 +297,9 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
                 }
             }
         }
-        printf("  remesh_tets: %lld active voxels -> V=%d F=%d (edge_fraction=%.4g, clamped=%zu)\n",
+        post_log::print("  remesh_tets: %lld active voxels -> V=%d F=%d (edge_fraction=%.4g, clamped=%zu)\n",
                (long long)Na, out.V(), out.F(), min_fraction, clamped_intersections);
-        fflush(stdout);
+        post_log::flush();
         return out;
     }
 
@@ -345,12 +349,12 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
     const int nt = (int)std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::vector<int32_t>> tq((size_t)nt);
     {
-        std::vector<std::thread> ts;
+        std::vector<std::future<void>> ts;
         const int64_t chunk = (Na + nt - 1) / nt;
         for (int t = 0; t < nt; ++t) {
             const int64_t b = (int64_t)t * chunk, e = std::min(Na, b + chunk);
             if (b >= e) break;
-            ts.emplace_back([&, t, b, e]() {
+            ts.push_back(std::async(std::launch::async, [&, t, b, e]() {
                 auto& lq = tq[(size_t)t];
                 lq.reserve((size_t)(e - b) * 6);
                 static const int S1N[6] = {0, 1, 2, 0, 2, 3};
@@ -372,9 +376,9 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
                         for (int k = 0; k < 6; ++k) lq.push_back(q[sp[k]]);
                     }
                 }
-            });
+            }));
         }
-        for (auto& th : ts) th.join();
+        for (auto& th : ts) th.get();
     }
     std::vector<size_t> qoff((size_t)nt + 1, 0);
     for (int t = 0; t < nt; ++t) qoff[(size_t)t + 1] = qoff[(size_t)t] + tq[(size_t)t].size();
@@ -392,11 +396,11 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
             std::vector<int32_t>().swap(lq);
         }
     } else {
-        std::vector<std::thread> ts;
+        std::vector<std::future<void>> ts;
         ts.reserve((size_t)nt);
         for (int t = 0; t < nt; ++t) {
             if (tq[(size_t)t].empty()) continue;
-            ts.emplace_back([&, t]() {
+            ts.push_back(std::async(std::launch::async, [&, t]() {
                 auto& lq = tq[(size_t)t];
                 for (int32_t v : lq) {
                     if (!used[(size_t)v].load(std::memory_order_relaxed))
@@ -404,9 +408,9 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
                 }
                 std::copy(lq.begin(), lq.end(), qfaces.begin() + (ptrdiff_t)qoff[(size_t)t]);
                 std::vector<int32_t>().swap(lq);
-            });
+            }));
         }
-        for (auto& th : ts) th.join();
+        for (auto& th : ts) th.get();
     }
 
     // Compact used dual vertices (bit-exact order via parallel prefix sum); map back to world coords.
@@ -421,18 +425,18 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
             for (int64_t i = 0; i < Na; ++i) c += used[(size_t)i].load(std::memory_order_relaxed);
             vcnt[0] = c;
         } else {
-            std::vector<std::thread> ts;
+            std::vector<std::future<void>> ts;
             ts.reserve((size_t)vnt);
             for (int t = 0; t < vnt; ++t) {
                 const int64_t b = (int64_t)t * vchunk, e = std::min(Na, b + vchunk);
                 if (b >= e) continue;
-                ts.emplace_back([&, t, b, e]() {
+                ts.push_back(std::async(std::launch::async, [&, t, b, e]() {
                     int c = 0;
                     for (int64_t i = b; i < e; ++i) c += used[(size_t)i].load(std::memory_order_relaxed);
                     vcnt[(size_t)t] = c;
-                });
+                }));
             }
-            for (auto& th : ts) th.join();
+            for (auto& th : ts) th.get();
         }
         std::vector<int> voff((size_t)vnt + 1, 0);
         for (int t = 0; t < vnt; ++t) voff[(size_t)t + 1] = voff[(size_t)t] + vcnt[(size_t)t];
@@ -453,14 +457,14 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         if (vnt == 1) {
             scatter_v(0, 0, Na);
         } else {
-            std::vector<std::thread> ts;
+            std::vector<std::future<void>> ts;
             ts.reserve((size_t)vnt);
             for (int t = 0; t < vnt; ++t) {
                 const int64_t b = (int64_t)t * vchunk, e = std::min(Na, b + vchunk);
                 if (b >= e) continue;
-                ts.emplace_back(scatter_v, t, b, e);
+                ts.push_back(std::async(std::launch::async, scatter_v, t, b, e));
             }
-            for (auto& th : ts) th.join();
+            for (auto& th : ts) th.get();
         }
     }
     out.faces.resize(qfaces.size());
@@ -491,7 +495,7 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
                 ambiguous += s00 == s11 && s10 == s01 && s00 != s10;
             }
         }
-        printf("  remesh_dc: ambiguous shared voxel faces=%lld\n", (long long)ambiguous);
+        post_log::print("  remesh_dc: ambiguous shared voxel faces=%lld\n", (long long)ambiguous);
     }
 
     // Project the dual vertices back onto the input surface (reference:
@@ -519,13 +523,13 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
             if (local) missed.fetch_add(local, std::memory_order_relaxed);
         });
         if (missed.load())
-            printf("  remesh_dc: project_back %.2f (%lld/%lld vertices had no hit in range)\n",
+            post_log::print("  remesh_dc: project_back %.2f (%lld/%lld vertices had no hit in range)\n",
                    project_back, (long long)missed.load(), (long long)NV);
     }
 
-    printf("  remesh_dc: %lld active voxels -> V=%d F=%d (eps=%.4g, project_back=%.2f)\n",
+    post_log::print("  remesh_dc: %lld active voxels -> V=%d F=%d (eps=%.4g, project_back=%.2f)\n",
            (long long)Na, out.V(), out.F(), eps, project_back);
-    fflush(stdout);
+    post_log::flush();
     return out;
 }
 
