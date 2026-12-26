@@ -229,6 +229,18 @@ static void fill_decoded_holes(trellis::Mesh& mesh) {
     if (nh > 0) trellis::post_log::print("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
 }
 
+static float remesh_project_back(const trellis::TrellisParams& cfg) {
+    if (cfg.project_back >= 0.0f) return cfg.project_back;
+    if (const char* v = std::getenv("TRELLIS_REMESH_PROJECT_BACK"); v && *v) {
+        char* end = nullptr;
+        const float f = std::strtof(v, &end);
+        if (end != v && !*end && std::isfinite(f))
+            return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+        fprintf(stderr, "[remesh] ignoring invalid TRELLIS_REMESH_PROJECT_BACK=%s\n", v);
+    }
+    return 0.0f;
+}
+
 static void prepare_mesh(trellis::Mesh& mesh, int geom_res, const trellis::TrellisParams& cfg,
                          MeshPost& post, std::vector<float>* colors, std::vector<int32_t>* kept) {
     double pts = now();
@@ -240,9 +252,10 @@ static void prepare_mesh(trellis::Mesh& mesh, int geom_res, const trellis::Trell
     post.bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F());
     post.bvh_time = now() - pts; pts = now();
     int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
+    const float proj_back = remesh_project_back(cfg);
     auto& rm = post.rm;
     rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(),
-                                         post.bvh, geom_res, remesh_band);
+                                         post.bvh, geom_res, remesh_band, proj_back);
     post.remesh = now() - pts; pts = now();
     if (rm.F() > 0) {
         trellis::clean_mesh(rm.V(), rm.faces);
@@ -289,7 +302,8 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         const int dband = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
         trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
                                                           mesh.faces.data(), mesh.F(),
-                                                          dbvh, geom_res, dband);
+                                                          dbvh, geom_res, dband,
+                                                          remesh_project_back(cfg));
         if (rm.F() > 0) {
             trellis::clean_mesh(rm.V(), rm.faces);
             trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
@@ -1708,7 +1722,10 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         // for the original fallback path when we have no usable LR subdivision tree.
         const int tex_res = cfg.tex_res > 0 ? cfg.tex_res
                           : (cascade && (int)so.coords.size() > DENSE_TEX ? 512 : so.res);
-        mixed = do_tex && cascade && tex_res != so.res && !pix && !refine;
+        // Only the res-512 texture fallback uses the mixed LR-guide path. An explicit
+        // --res 1536 --tex-res 1024 request must stay on the HR tex_flow_1024 path
+        // (grid = RES/16), instead of silently downgrading to tex_flow_512.gguf.
+        mixed = do_tex && cascade && tex_res == 512 && tex_res != so.res && !pix && !refine;
         if (!mixed || tex_res != 512 || so_tex.subs.size() != 4 || so_tex.coords.empty()) so_tex = {};
         if (!mixed || !so_tex.subs.empty()) shape_dec_reuse.free();
         printf("      decoded voxels @res%d = %d\n", so.res, (int)so.coords.size());
@@ -1776,7 +1793,8 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             fprintf(stderr, "[trellis] dual PBR requires TRELLIS.2 with 1024 geometry and 512 primary PBR\n");
             return 1;
         }
-        printf("[6/7] texture SLAT flow + PBR decode%s\n", mixed ? "  (res-512 texture on res-1024 mesh)" : "");
+        if (mixed) printf("[6/7] texture SLAT flow + PBR decode  (res-512 texture on res-%d mesh)\n", RES);
+        else       printf("[6/7] texture SLAT flow + PBR decode\n");
         dt_decode = now() - st_t; st_t = now();
 
         if (mixed) {

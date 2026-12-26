@@ -247,6 +247,8 @@ void print_usage(const char* argv0, bool server) {
         "      --band N            narrow-band DC remesh band width (default: auto —\n"
         "                          res/512, i.e. 1 @512 / 2 @1024, which suppresses the\n"
         "                          res-1024 outer-skin speckle; N forces that width)\n"
+        "      --project-back F    pull remeshed DC vertices back toward the decoded\n"
+        "                          surface (0..1, default 0; also TRELLIS_REMESH_PROJECT_BACK)\n"
         "      --faces N           QEM decimation face target, >= 1000 (default 300K @1024\n"
         "                          and @1536 / 150K @512). Lower = lighter asset, faster\n"
         "                          UV unwrap; e.g. 50000 for a game prop\n"
@@ -402,6 +404,14 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--box-uv")               { p.xatlas = false; }
         else if (a == "--dump-post")            { const char* v = need(a.c_str()); if (!v) return false; p.dump_post = v; }
         else if (a == "--band")                 { const char* v = need(a.c_str()); if (!v) return false; p.band = atoi(v); }
+        else if (a == "--project-back")         { const char* v = need(a.c_str()); if (!v) return false;
+                                                  char* end = nullptr;
+                                                  const float f = std::strtof(v, &end);
+                                                  if (end == v || *end || !std::isfinite(f) || f < 0.0f || f > 1.0f) {
+                                                      fprintf(stderr, "[trellis] --project-back must be a number in [0, 1]\n");
+                                                      return false;
+                                                  }
+                                                  p.project_back = f; }
         else if (a == "--decim")                { const char* v = need(a.c_str()); if (!v) return false; p.decim = atoi(v); }
         else if (a == "--faces")                { const char* v = need(a.c_str()); if (!v) return false;
                                                   std::string error;

@@ -79,6 +79,8 @@ struct TrellisParams {
                                 //   2 @1024 — which suppresses the res-1024 "outer-skin"
                                 //   speckle (issue #22). >0 forces that width (e.g. 1 for
                                 //   the thin-wall reference look, 2 for a thicker shell).
+    float project_back = -1.0f; // remesh_narrow_band_dc projection factor (0..1);
+                                //   <0 = unset (TRELLIS_REMESH_PROJECT_BACK or 0.0).
     int  decim    = -1;         // decimation cluster grid   (-1 => per-cascade default)
     int  faces    = -1;         // QEM decimation face target (-1 => per-cascade default,
                                 //   see qem_face_target()). Only the default QEM path
