@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -277,10 +278,19 @@ Model Model::load(const std::string& path, int gpu) {
     // are a few hundred KB per file and quantizing them saves nothing, so expand them on
     // every backend. TRELLIS_KEEP_SMALL_K_QUANT=1 keeps them quantized (A/B against the bug).
     std::map<std::string, ggml_type> expanded;   // name -> on-disk type, converted while streaming
-    if (!std::getenv("TRELLIS_KEEP_SMALL_K_QUANT")) {
+    const bool small_k = !std::getenv("TRELLIS_KEEP_SMALL_K_QUANT");
+    const char* mlp = std::getenv("TRELLIS_DECODER_MLP_F16");
+    const bool decoder_mlp = mlp && !std::strcmp(mlp, "1") &&
+        (m.arch == "trellis2-shape-dec" || m.arch == "trellis2-tex-dec");
+    if (small_k || decoder_mlp) {
         for (int64_t i = 0; i < gguf_get_n_tensors(m.gguf); ++i) {
             ggml_tensor* t = ggml_get_tensor(meta, gguf_get_tensor_name(m.gguf, i));
-            if (!t || !ggml_is_quantized(t->type) || ggml_n_dims(t) != 2 || t->ne[0] >= kMinQuantK) continue;
+            if (!t || !ggml_is_quantized(t->type) || ggml_n_dims(t) != 2) continue;
+            const std::string_view name = ggml_get_name(t);
+            const bool expand_mlp = decoder_mlp && t->type == GGML_TYPE_Q8_0 &&
+                name.find(".mlp.") != std::string_view::npos &&
+                name.size() >= 7 && name.substr(name.size() - 7) == ".weight";
+            if (!expand_mlp && !(small_k && t->ne[0] < kMinQuantK)) continue;
             if (!ggml_get_type_traits(t->type)->to_float) continue;
             expanded[ggml_get_name(t)] = t->type;
             t->type  = GGML_TYPE_F16;
@@ -288,7 +298,7 @@ Model Model::load(const std::string& path, int gpu) {
             for (int d = 1; d < GGML_MAX_DIMS; ++d) t->nb[d] = t->nb[d - 1] * t->ne[d - 1];
         }
         if (!expanded.empty() && verbose())
-            fprintf(stderr, "[trellis:dbg] %s: %zu small-K quantized tensor(s) -> F16\n",
+            fprintf(stderr, "[trellis:dbg] %s: %zu quantized tensor(s) -> F16\n",
                     path.substr(path.find_last_of("/\\") + 1).c_str(), expanded.size());
     }
 

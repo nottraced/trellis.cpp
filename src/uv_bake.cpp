@@ -1596,7 +1596,9 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     printf("  [uv-coverage] %lld/%zu texels (%.2f%%), packing grid=%u\n",
            (long long)covered, mask.size(), 100.0 * covered / mask.size(),
            po.resolution ? po.resolution : 1024u);
-    telea_inpaint(out.base, out.mr, mask, T, 3, 1);
+    const char* mode = std::getenv("TRELLIS_INPAINT_MODE");
+    if (mode && !std::strcmp(mode, "bfs")) dilate_full(out.base, out.mr, mask, T);
+    else telea_inpaint(out.base, out.mr, mask, T, 3, 1);
     dt_uv_inpaint = uv_now() - tuv_s;
     printf("  [uv-time] prep=%.2fs chart=%.2fs pack=%.2fs reindex=%.2fs raster=%.2fs normal=%.2fs inpaint=%.2fs total=%.2fs\n",
            dt_uv_prep, dt_uv_chart, dt_uv_pack, dt_uv_reindex, dt_uv_raster, dt_uv_normal, dt_uv_inpaint,

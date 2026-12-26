@@ -95,9 +95,12 @@ static std::vector<float> decode_unet(const Model& m, const std::vector<float>& 
     std::vector<float> h = linear_rows(m, latent, 32, N, "from_latent", 1024, false);
     struct Stage { int C, nblk, Cout, c2si; const char* s; };
     const Stage stages[4] = { {1024,4,512,4,"0"}, {512,16,256,16,"1"}, {256,8,128,8,"2"}, {128,4,64,4,"3"} };
+    const char* disable = std::getenv("TRELLIS_NO_NBR_REUSE");
+    const bool reuse = !(disable && *disable && *disable != '0');
+    std::vector<int32_t> nbr;
     for (int si = 0; si < 4; ++si) {
         const Stage& st = stages[si];
-        std::vector<int32_t> nbr = build_neighbor_table(coords);
+        if (nbr.size() != 27 * coords.size()) nbr = build_neighbor_table(coords);
         if (getenv("TRELLIS_DBG_MEM"))
             fprintf(stderr, "    == stage %d: C=%d nblk=%d N=%d | host h=%.2f GB nbr=%.2f GB\n",
                     si, st.C, st.nblk, N, (double)h.size() * 4 / 1e9, (double)nbr.size() * 4 / 1e9);
@@ -152,8 +155,11 @@ static std::vector<float> decode_unet(const Model& m, const std::vector<float>& 
         }
         mem_probe("after ConvNeXt stage");
         const std::vector<uint8_t>* ext = guide_subs ? &(*guide_subs)[si] : nullptr;
+        // C2S conv2 already used the next stage's exact coordinate order.
+        std::vector<int32_t> next_nbr;
         C2SResult r = sparse_c2s(m, std::string("blocks.") + st.s + "." + std::to_string(st.c2si), h, st.C, coords, st.Cout, ext, &nbr,
-                                 coords_only && si == 3);
+                                 coords_only && si == 3, reuse && si < 3 ? &next_nbr : nullptr);
+        nbr = std::move(next_nbr);
         if (subs_out) subs_out->push_back(std::move(r.subdiv));
         h = std::move(r.feats); coords = std::move(r.coords); N = (int)coords.size();
         mem_probe("after c2s");

@@ -562,7 +562,8 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                      const std::vector<float>& feats_in, int Cin,
                      const std::vector<std::array<int,3>>& coords, int Cout,
                      const std::vector<uint8_t>* ext_subdiv,
-                     const std::vector<int32_t>* ext_nbr, bool coords_only) {
+                     const std::vector<int32_t>* ext_nbr, bool coords_only,
+                     std::vector<int32_t>* next_nbr) {
     const int N = (int)coords.size();
     if (N == 0) throw std::runtime_error("c2s: empty input coordinate set in " + prefix);
     if (Cin <= 0 || Cout <= 0 || feats_in.size() != (size_t)Cin * N)
@@ -890,6 +891,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         std::copy(ov.begin(), ov.end(), outv.begin() + (size_t)Cout * m0);
     }
 
+    if (next_nbr) *next_nbr = std::move(nnbr);
     return { std::move(outv), std::move(nc), Cout, std::move(mask_used) };
 }
 
