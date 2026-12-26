@@ -134,12 +134,20 @@ DitRunner::DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
     : m_(m), p_(p), N_(N), Lc_(n_cond) {
     const char* disable = std::getenv("TRELLIS_NO_KV_CACHE");
     const bool cache = !m.sched && !(disable && *disable && *disable != '0');
+    const char* no_neg = std::getenv("TRELLIS_NO_CONST_NEG");
+    // Short contexts already use exact SDPA even when FA is enabled.
+    p_.allow_const_neg = p.allow_const_neg && !p.proj_mode && !m.sched &&
+                         (Lc_ >= 256 || (g_no_fa && Lc_ > 1)) &&
+                         !(no_neg && *no_neg && *no_neg != '0') &&
+                         !std::getenv("TRELLIS_FA_NOMASK") && !std::getenv("TRELLIS_DBG_NAN");
     if (!build(cache)) {
-        if (!cache) throw std::runtime_error("DitRunner: alloc failed");
-        fprintf(stderr, "      [dit] persistent allocation failed, retrying uncached\n");
+        if (!cache && !p_.allow_const_neg) throw std::runtime_error("DitRunner: alloc failed");
+        fprintf(stderr, "      [dit] allocation failed, retrying uncached\n");
         exec_.reset();
         persistent_.reset();
         inter_.clear();
+        p_.allow_const_neg = false;
+        neg_graph_ = nullptr;
         if (!build(false)) throw std::runtime_error("DitRunner: alloc failed");
     }
     if (persistent_) {
@@ -158,6 +166,9 @@ bool DitRunner::build(bool cache) {
     static constexpr size_t kDitGraphNodes = 65536;
     size_t meta = ggml_tensor_overhead() * kDitGraphNodes +
                   ggml_graph_overhead_custom(kDitGraphNodes, false) + (1 << 20);
+    if (p_.allow_const_neg)
+        meta += ggml_tensor_overhead() * kDitGraphNodes + ggml_graph_overhead_custom(kDitGraphNodes, false)
+              + ggml_graph_overhead_custom(2 * kDitGraphNodes, false);
     constexpr size_t prep_nodes = 8192;
     if (cache) meta += ggml_graph_overhead_custom(prep_nodes, false);
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ meta, nullptr, true }), ggml_free);
@@ -191,12 +202,27 @@ bool DitRunner::build(bool cache) {
         if (dbg_nan_) for (auto& [nm, t] : inter_) { ggml_build_forward_expand(g_, t); ggml_set_output(t); }
     }
     log_graph("dit.graph", g_);
+    ggml_cgraph* allocation = g_;
+    if (p_.allow_const_neg) {
+        // Plan both graphs in sequence so they share a single scratch buffer.
+        // Execute only one at a time. Neither graph depends on the other's output.
+        neg_token_ = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, p_.d_cond);
+        ggml_set_input(neg_token_);
+        neg_out_ = build_dit_dense(ctx_, m_, p_, gh0_, gtf_, neg_token_, nullptr, gcos_, gsin_);
+        ggml_set_output(neg_out_);
+        neg_graph_ = ggml_new_graph_custom(ctx_, kDitGraphNodes, false);
+        ggml_build_forward_expand(neg_graph_, neg_out_);
+        log_graph("dit.const_neg", neg_graph_);
+        allocation = ggml_new_graph_custom(ctx_, 2 * kDitGraphNodes, false);
+        ggml_build_forward_expand(allocation, gout_);
+        ggml_build_forward_expand(allocation, neg_out_);
+    }
     {
         ScopedTimer _t("dit.alloc_graph");
         if (cache && !persistent_->live.allocate(m_.backend)) return false;
         if (kv && !persistent_->prep.alloc(kv->graph)) return false;
         exec_ = std::make_unique<GraphExec>(m_);
-        if (!exec_->alloc(g_)) return false;
+        if (!exec_->alloc(allocation)) return false;
     }
     if (getenv("TRELLIS_DBG_ALLOC"))
         fprintf(stderr, "      [dit-alloc] N=%d nodes=%d buffer = %.2f GB\n",
@@ -215,7 +241,12 @@ std::vector<float> DitRunner::forward(const std::vector<float>& xt, float t_scal
     std::vector<float> tf; timestep_embedding(t_scaled, tf);
     ggml_backend_tensor_set(gh0_,  xt.data(), 0, xt.size() * 4);
     ggml_backend_tensor_set(gtf_,  tf.data(), 0, tf.size() * 4);
-    if (persistent_ && persistent_->kv.graph) persistent_->select(m_.backend, gcond_, c.cond);
+    // Compare every adjacent token exactly, including the last. Bypass KV
+    // selection entirely for this branch so the positive cache stays live.
+    const bool constant = neg_graph_ && c.negative && !c.proj &&
+        std::memcmp(c.cond, c.cond + p_.d_cond, (size_t)(Lc_ - 1) * p_.d_cond * sizeof(float)) == 0;
+    if (constant) ggml_backend_tensor_set(neg_token_, c.cond, 0, ggml_nbytes(neg_token_));
+    else if (persistent_ && persistent_->kv.graph) persistent_->select(m_.backend, gcond_, c.cond);
     else ggml_backend_tensor_set(gcond_, c.cond, 0, ggml_nbytes(gcond_));
     if (gproj_) {
         const size_t nb = (size_t)p_.proj_ch * N_ * 4;
@@ -227,10 +258,11 @@ std::vector<float> DitRunner::forward(const std::vector<float>& xt, float t_scal
         ggml_backend_tensor_set(gcos_, rcos_.data(), 0, rcos_.size() * sizeof(float));
         ggml_backend_tensor_set(gsin_, rsin_.data(), 0, rsin_.size() * sizeof(float));
     }
-    if (exec_->compute(g_, "dit.forward") != GGML_STATUS_SUCCESS)
+    auto* output = constant ? neg_out_ : gout_;
+    if (exec_->compute(constant ? neg_graph_ : g_, constant ? "dit.const_neg" : "dit.forward") != GGML_STATUS_SUCCESS)
         throw std::runtime_error("DitRunner: compute failed");
     std::vector<float> outv;
-    { ScopedTimer _t("dit.readback"); outv = tensor_to_f32(gout_); }
+    { ScopedTimer _t("dit.readback"); outv = tensor_to_f32(output); }
     size_t out_bad = 0; for (float x : outv) if (!std::isfinite(x)) out_bad++;
     // Dump the per-layer breakdown for the FIRST forward whose OUTPUT goes NaN (the failing low-t
     // step), not just the very first forward (which is clean) — that's where to look for the cause.
@@ -250,8 +282,8 @@ std::vector<float> DitRunner::forward(const std::vector<float>& xt, float t_scal
         fprintf(stderr, "      [dit-fwd %2d] t=%.3f mean=%.4f std=%.4f min=%.3f max=%.3f nan/inf=%zu"
                         "  out=%p buf=%s\n",
                 n_fwd_++, t_scaled, mean, std, mn, mx, bad,
-                (void*) gout_->data,
-                gout_->buffer ? ggml_backend_buffer_name(gout_->buffer) : "(none)");
+                (void*) output->data,
+                output->buffer ? ggml_backend_buffer_name(output->buffer) : "(none)");
     }
 
     if (dbg_nan_ && !dbg_done_ && out_bad > 0) {
@@ -486,9 +518,11 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
 std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
                                const FlowCond& cond, const FlowCond& neg_cond, const SamplerParams& sp,
                                std::vector<std::vector<float>>* trace) {
+    FlowCond neg = neg_cond;
+    neg.negative = true;
     return euler_loop(std::move(sample), sp, trace, 1,
         [&](int, const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
-            guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, nullptr, pred, nullptr, n_fwd);
+            guided_velocity(fwd, x, t, gs, cond, neg, sp, nullptr, pred, nullptr, n_fwd);
         });
 }
 

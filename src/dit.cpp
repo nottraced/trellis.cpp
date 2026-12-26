@@ -8,8 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace trellis {
 
@@ -103,7 +105,10 @@ static T* build_pad_mask(ggml_context* c, int64_t Lk_real, int64_t Lq) {
     return ggml_repeat(c, colh, ggml_new_tensor_2d(c, GGML_TYPE_F16, Lk_pad, Lq_pad)); // [Lk_pad,Lq_pad] F16
 }
 
-// SDPA over heads. q:[hd,nh,Lq]  k,v:[hd,nh,Lk] -> [d_model, Lq].  `mask`: optional [Lk_pad,Lq] F16.
+// Graph-local: the unpadded key count determines which columns are masked.
+// Query tails may have a different size even within the same attention.
+using PadMasks = std::map<std::pair<int64_t, int64_t>, T*>;
+
 static bool model_backend_is_htp(const Model& m) {
     const char* name = m.backend ? ggml_backend_name(m.backend) : nullptr;
     const std::string backend = name ? name : "";
@@ -113,8 +118,23 @@ static bool model_backend_is_htp(const Model& m) {
            std::tolower((unsigned char)backend[2]) == 'p';
 }
 
+static constexpr float V_SCALE = 1.0f / 256.0f;
+
+static bool use_fast_fa(const Model& m) {
+    // Fast mode uses F16 K/V + the backend's default accumulation. It is the HTP
+    // default after the 12-step res512 gate showed a 3.53x end-to-end speedup with
+    // identical sparse voxels and 1.5% decoded-voxel drift. Other backends retain
+    // BF16 K/V + F32 accumulation unless explicitly forced. Test binaries that do
+    // not enter trellis_run keep the historical TRELLIS_FA_FAST environment switch.
+    return g_fa_fast >= 0 ? g_fa_fast == 1
+           : std::getenv("TRELLIS_FA_F32") ? false
+           : std::getenv("TRELLIS_FA_FAST") ? true
+           : model_backend_is_htp(m);
+}
+
+// SDPA over heads. q:[hd,nh,Lq]  k,v:[hd,nh,Lk] -> [d_model, Lq].
 static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
-               int d_model, T* mask = nullptr, CrossKV* cache = nullptr) {
+               int d_model, PadMasks* masks, CrossKV* cache = nullptr) {
     const float scale = 1.0f / std::sqrt((float)q->ne[0]);
     // FlashAttention: a fused, tiled SDPA that never materialises the [Lk,Lq,nh] score
     // matrix — O(N) memory instead of O(N^2). That score buffer is exactly what OOMs the
@@ -155,15 +175,7 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
     // path instead; at Lk = 5 it is cheaper than FA anyway.
     const bool no_fa = g_no_fa || k->ne[2] < 256;
     if (!no_fa) {
-        // Fast mode uses F16 K/V + the backend's default accumulation. It is the HTP
-        // default after the 12-step res512 gate showed a 3.53x end-to-end speedup with
-        // identical sparse voxels and 1.5% decoded-voxel drift. Other backends retain
-        // BF16 K/V + F32 accumulation unless explicitly forced. Test binaries that do
-        // not enter trellis_run keep the historical TRELLIS_FA_FAST environment switch.
-        const bool fa_fast = g_fa_fast >= 0 ? g_fa_fast == 1
-                           : std::getenv("TRELLIS_FA_F32") ? false
-                           : std::getenv("TRELLIS_FA_FAST") ? true
-                           : model_backend_is_htp(m);
+        const bool fa_fast = use_fast_fa(m);
         // HIP TILE converts BF16 inputs to half internally. Option 2 bypasses
         // that round trip while retaining the FP32 accumulator request.
         const bool kv_f16 = fa_fast || g_fa_fast == 2;
@@ -186,7 +198,6 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
         T* qf = ggml_cont(c, ggml_permute(c, q, 0, 2, 1, 3));  // [hd, Lq, nh]
         if (qf->type != GGML_TYPE_F32) qf = ggml_cast(c, qf, GGML_TYPE_F32);
         T* kf = prep_kv(k);
-        constexpr float V_SCALE = 1.0f / 256.0f;
         T* vf = prep_kv(ggml_scale(c, v, V_SCALE));
         // TRELLIS_FA_NOMASK=1: drop the mask. If the output is UNCHANGED, the mask is being
         // ignored and the zero-padded keys are diluting the softmax (exp(0-rowmax) is only
@@ -227,9 +238,13 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
                                              qf->nb[1], qf->nb[2], (size_t)q0 * qf->nb[1]));
             T* cmask = nullptr;
             if (!fa_nomask) {
-                // A caller-supplied mask is only safe to reuse when this attention was not
-                // query-chunked. build_dit_dense no longer creates the giant full mask.
-                cmask = (mask && n == Lq) ? mask : build_pad_mask(c, Lk_real, n);
+                if (masks) {
+                    T*& entry = (*masks)[{Lk_real, n}];
+                    if (!entry) entry = build_pad_mask(c, Lk_real, n);
+                    cmask = entry;
+                } else {
+                    cmask = build_pad_mask(c, Lk_real, n);
+                }
             }
             T* o = ggml_flash_attn_ext(c, qc, kf, vf, cmask, scale, 0.0f, 0.0f); // [hd,nh,n]
             if (!fa_fast) ggml_prec_set_acc(o, GGML_PREC_F32);
@@ -288,7 +303,7 @@ static T* gamma32(ggml_context* c, const Model& m, const std::string& key) {
 }
 
 static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T* h,
-                    T* cos, T* sin, const DiTParams& p, const RopeIndices& rows, T* mask) {
+                    T* cos, T* sin, const DiTParams& p, const RopeIndices& rows, PadMasks* masks) {
     const int hd = p.head_dim, nh = p.n_heads;
     const int64_t L = h->ne[1];
     T* qkv = lin(c, m, pre + ".to_qkv", h);                     // [3*d_model, L]
@@ -302,13 +317,26 @@ static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T* 
     k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
     q = apply_rope(c, q, cos, sin, rows);
     k = apply_rope(c, k, cos, sin, rows);
-    return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, mask));
+    return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, masks));
 }
 
 static T* cross_attn(ggml_context* c, const Model& m, const std::string& pre, T* h, T* cond,
-                     const DiTParams& p, T* mask, CrossKV* cache) {
+                     const DiTParams& p, PadMasks* masks, CrossKV* cache) {
     const int hd = p.head_dim, nh = p.n_heads;
     const int64_t L = h->ne[1], Lc = cond->ne[1];
+    // A single context token has softmax weight 1 for every query and head.
+    // Keep both affine projections. The residual add broadcasts [d_model, 1].
+    if (p.allow_const_neg && Lc == 1 && !p.proj_mode && !cache) {
+        T* kv = lin(c, m, pre + ".to_kv", cond);
+        T* v = ggml_view_1d(c, kv, p.d_model, p.d_model * kv->nb[0]);
+        // Preserve the full graph's V rounding before the output projection.
+        if (!g_no_fa) {
+            const auto type = use_fast_fa(m) || g_fa_fast == 2 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+            v = ggml_cast(c, ggml_scale(c, v, V_SCALE), type);
+            v = ggml_scale(c, ggml_cast(c, v, GGML_TYPE_F32), 1.0f / V_SCALE);
+        }
+        return lin(c, m, pre + ".to_out", v);
+    }
     T* q = lin(c, m, pre + ".to_q", h);
     q = ggml_reshape_3d(c, q, hd, nh, L);
     T* kv = lin(c, m, pre + ".to_kv", cond);                    // [2*d_model, Lc]
@@ -320,7 +348,7 @@ static T* cross_attn(ggml_context* c, const Model& m, const std::string& pre, T*
     T* k = pick(0); T* v = pick(1);
     q = rms_gamma(c, q, gamma32(c, m, pre + ".q_rms_norm.gamma"), p.rms_eps);
     k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
-    return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, mask, cache));
+    return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, masks, cache));
 }
 
 // x*(1+scale)+shift, scale/shift: [d_model] broadcast over L
@@ -330,7 +358,7 @@ static T* modulate(ggml_context* c, T* x, T* scale, T* shift) {
 
 static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T* proj,
                 T* cos, T* sin, const DiTParams& p, std::map<std::string, T*>* inter,
-                const RopeIndices& rows, T* self_mask, T* cross_mask, CrossKV* cache) {
+                const RopeIndices& rows, PadMasks* masks, CrossKV* cache) {
     const std::string b = "blocks." + std::to_string(i);
     const int dm = p.d_model;
     auto dbg = [&](const char* n, T* t) { if (inter && i == 0) { (*inter)[n] = t; ggml_set_name(t, n); } return t; };
@@ -341,7 +369,7 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
 
     T* hh = layernorm(c, h, p.ln_eps);
     hh = modulate(c, hh, scale_msa, shift_msa);
-    hh = self_attn(c, m, b + ".self_attn", hh, cos, sin, p, rows, self_mask);
+    hh = self_attn(c, m, b + ".self_attn", hh, cos, sin, p, rows, masks);
     dbg("blk0_msa", hh);
     h = ggml_add(c, h, ggml_mul(c, hh, gate_msa));
 
@@ -350,10 +378,10 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
         // ProjectAttention: cross_attn_block(h, global_tokens) + proj_linear(view_aligned).
         // The sum REPLACES the cross-attention output as the residual branch (both the dense
         // and the sparse Pixal3D modules do exactly this), so the add below is unchanged.
-        hh = cross_attn(c, m, b + ".cross_attn.cross_attn_block", hh, cond, p, cross_mask, cache);
+        hh = cross_attn(c, m, b + ".cross_attn.cross_attn_block", hh, cond, p, masks, cache);
         hh = ggml_add(c, hh, lin(c, m, b + ".cross_attn.proj_linear", proj));
     } else {
-        hh = cross_attn(c, m, b + ".cross_attn", hh, cond, p, cross_mask, cache);
+        hh = cross_attn(c, m, b + ".cross_attn", hh, cond, p, masks, cache);
     }
     dbg("blk0_cross", hh);
     h = ggml_add(c, h, hh);
@@ -384,24 +412,17 @@ ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p
     T* mod = lin(c, m, "adaLN_modulation.1", ggml_silu(c, te));// [6*d_model]
     keep("t_emb_mod", mod);
 
-    // All blocks use the same head dimension. Reuse the two tiny index vectors,
-    // and share small masks only. Large/chunked masks must stay short-lived.
+    // All blocks use the same head dimension and padding geometry.
     const float hd = (float)p.head_dim;
     const RopeIndices rows{
         ggml_cast(c, ggml_arange(c, 0.0f, hd, 2.0f), GGML_TYPE_I32),
         ggml_cast(c, ggml_arange(c, 1.0f, hd, 2.0f), GGML_TYPE_I32)
     };
-    const int64_t L = h0->ne[1];
-    auto small_mask = [&](int64_t keys) -> T* {
-        if (g_no_fa || keys < 256 || std::getenv("TRELLIS_FA_NOMASK") ||
-            std::getenv("TRELLIS_FA_MASK_CHUNK_MB")) return nullptr;
-        const int64_t bytes = ((keys + 255) / 256 * 256) * ((L + 63) / 64 * 64) * 2;
-        return bytes <= 16 * 1024 * 1024 ? build_pad_mask(c, keys, L) : nullptr;
-    };
-    T* self_mask = small_mask(L);
-    T* cross_mask = small_mask(cond->ne[1]);
+    PadMasks storage;
+    const char* disable = std::getenv("TRELLIS_NO_MASK_CACHE");
+    PadMasks* masks = disable && *disable && *disable != '0' ? nullptr : &storage;
     for (int i = 0; i < p.n_blocks; ++i) {
-        h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, rows, self_mask, cross_mask, cache);
+        h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, rows, masks, cache);
         if (i == 0) keep("after_block0", h);
         if (i == 1) keep("after_block1", h);
         if (i == p.n_blocks - 1) keep("after_block29", h);

@@ -30,6 +30,7 @@ struct DiTParams {
     // view-aligned feature into model space and is added to the cross-attention output.
     bool  proj_mode    = false;
     int   proj_ch      = 0;       // proj_in_channels: 1024 bare, 2048 with the NAF branch
+    bool  allow_const_neg = false; // single-view CFG only
 };
 
 // Optional split point for FA cross-attention. The preparation graph writes

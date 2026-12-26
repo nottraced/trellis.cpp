@@ -42,6 +42,7 @@ struct SamplerParams {
 struct FlowCond {
     const float* cond = nullptr;   // [d_cond * n_cond]
     const float* proj = nullptr;   // [proj_ch * N]
+    bool negative = false;         // marked by the single-view sampler
     FlowCond() = default;
     FlowCond(const float* c) : cond(c) {}
     FlowCond(const float* c, const float* p) : cond(c), proj(p) {}
@@ -61,6 +62,8 @@ public:
 private:
     const Model& m_; DiTParams p_; int N_, Lc_;
     ggml_context* ctx_ = nullptr; ggml_cgraph* g_ = nullptr;
+    ggml_cgraph* neg_graph_ = nullptr;
+    ggml_tensor *neg_token_ = nullptr, *neg_out_ = nullptr;
     // Owns graph allocation and execution for both direct and scheduled backends.
     struct Persistent;
     std::unique_ptr<Persistent> persistent_;

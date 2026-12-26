@@ -831,6 +831,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             trellis::Model m = trellis::Model::load(M + "/ss_flow.gguf", gpu);
             ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
+            p.allow_const_neg = cfg.gss != 1.0f;
             std::unique_ptr<trellis::DitRunner> run(trellis::make_dense_runner(m, p, 16, Lc));
             trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
             trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.ss_steps, cfg.steps); sp.guidance_strength = cfg.gss; sp.guidance_rescale = 0.7f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 5.0f;
@@ -857,6 +858,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             trellis::Model m = trellis::Model::load(M + "/shape_flow_512.gguf", gpu);
             ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
+            p.allow_const_neg = cfg.gsh != 1.0f;
             std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, coords, Lc));
             trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
             trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.shape_steps, cfg.steps); sp.guidance_strength = cfg.gsh; sp.guidance_rescale = 0.5f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 3.0f;
@@ -1539,6 +1541,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
         // so its proj tokens line up one-to-one with the DiT tokens in the same x-major order.
         trellis::ProjCond pc;
         if (pix) pc = build_proj(16, 512, 0, p.proj_ch, nullptr);
+        p.allow_const_neg = V == 1 && !pix && cfg.gss != 1.0f;
         std::unique_ptr<trellis::DitRunner> run(trellis::make_dense_runner(m, p, 16, Lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.ss_steps, cfg.steps); sp.guidance_strength=cfg.gss; sp.guidance_rescale=0.7f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=5.0f;
@@ -1601,6 +1604,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         trellis::ProjCond pc;
         if (pix) pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
+        p.allow_const_neg = V == 1 && !pix && cfg.gsh != 1.0f;
         std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, cds, lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=trellis::stage_steps(cfg.shape_steps, cfg.steps); sp.guidance_strength=cfg.gsh; sp.guidance_rescale=0.5f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=3.0f;
