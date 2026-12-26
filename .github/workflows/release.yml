@@ -138,6 +138,7 @@ jobs:
           fi
           cmake -B build-rocm -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DGGML_HIP=ON -DGGML_HIP_GRAPHS=OFF -DGGML_OPENMP=OFF \
+            -DGGML_NATIVE=OFF \
             -DGPU_TARGETS=gfx1031 -DAMDGPU_TARGETS=gfx1031 -DCMAKE_HIP_ARCHITECTURES=gfx1031 \
             -DROCM_PATH="$HIP_PATH" -DCMAKE_PREFIX_PATH="$HIP_PATH" \
             -DCMAKE_HIP_FLAGS="$HIP_FLAGS" \
