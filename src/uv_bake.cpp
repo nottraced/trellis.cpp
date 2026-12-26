@@ -969,7 +969,7 @@ BakedMesh uv_chart_project(const std::vector<float>& verts, int V, const std::ve
 
 BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
                   const std::vector<float>& pbr6, int texsize, const VoxelPbr* vox,
-                  const NormalSource* nsrc, bool dense_uv) {
+                  const NormalSource* nsrc, bool dense_uv, int uv_pad) {
     BakedMesh out;
     std::unique_ptr<VoxSampler> vs;
     if (vox && vox->ok()) vs.reset(new VoxSampler(*vox));
@@ -1300,9 +1300,9 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     // packing at the bake resolution; chart-to-chart bleed at 0 padding is
     // handled by the inpaint (as in the reference).
     xatlas::PackOptions po;
-    po.padding = 2;
+    po.padding = (uint32_t)std::clamp(uv_pad, 0, 8);
     // Scale up the internal packing grid for large bakes. xatlas still grows
-    // a single atlas (texelsPerUnit=0). Keep the two-pixel island guard.
+    // a single atlas (texelsPerUnit=0). Keep the configured island guard.
     if (dense_uv && texsize >= 4096) po.resolution = 2048;
     xatlas::PackCharts(atlas, po);
     dt_uv_pack = uv_now() - tuv_s;

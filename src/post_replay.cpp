@@ -5,7 +5,7 @@
 //
 //   post-replay <dump.bin|triangles.obj> <out.glb> [--box-uv] [--faces N] [--atlas T]
 //               [--decim GRID] [--no-weld] [--no-fill] [--no-audit]
-//               [--band N] [--project-pbr] [--dense-uv] [--normal-map on|off]
+//               [--band N] [--project-pbr] [--dense-uv] [--uv-pad N] [--normal-map on|off]
 //               [--keep-components] [--dump-geometry mesh.obj]
 //               [--quad-match-output mesh.obj | --quad-safe-output mesh.obj]
 //               [--quad-refine-output quads.obj] [--quad-refine-forced ids.txt]
@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
     bool quad_match_safe = false;
     bool project_pbr = false;
     bool dense_uv = false, normal_map = false, audit_edges = true;
+    int uv_pad = 2;
     bool boxuv = false, do_weld = true, do_fill = true, do_bake = true, do_remesh = true, do_snap = true;
     bool keep_components = false, shape_flips = false, shape_smooth = false;
     float shape_min_angle = 1.0f;
@@ -93,6 +94,7 @@ int main(int argc, char** argv) {
         if (a == "--box-uv") boxuv = true;
         else if (a == "--project-pbr") project_pbr = true;
         else if (a == "--dense-uv") dense_uv = true;
+        else if (a == "--uv-pad" && i+1 < argc) { uv_pad = atoi(argv[++i]); if (uv_pad < 0 || uv_pad > 8) { fprintf(stderr, "--uv-pad must be 0..8\n"); return 2; } }
         else if (a == "--no-audit") audit_edges = false;
         else if (a == "--normal-map" && i+1 < argc) {
             const std::string mode = argv[++i];
@@ -566,7 +568,7 @@ int main(int argc, char** argv) {
     const std::vector<float> no_vp;
     trellis::BakedMesh bm = boxuv
         ? trellis::uv_box_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc)
-        : trellis::uv_bake(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc, dense_uv);
+        : trellis::uv_bake(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc, dense_uv, uv_pad);
     if (!boxuv && !bm.ok())
         bm = trellis::uv_chart_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc);
     printf("  [bake %.1fs]\n", now()-t);

@@ -240,6 +240,7 @@ void print_usage(const char* argv0, bool server) {
         "      --project-pbr       project every texel to the original surface before sampling\n"
         "      --late-pbr-clamp    clip PBR after interpolation, preserving raw values in dumps\n"
         "      --dense-uv          increase xatlas packing density on 4K+ atlases\n"
+        "      --uv-pad N          xatlas island padding in packing grid pixels (0..8, default 2)\n"
         "      --save-shape PATH   save 1024 shape and texture noise (CLI, tex-res 1024)\n"
         "      --load-shape PATH   reuse shape, skip SS/shape flow (CLI, tex-res 1024)\n"
         "      --steps N           flow sampler steps (default 12). Lower is faster and\n"
@@ -412,6 +413,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--project-pbr")          { p.project_pbr = true; }
         else if (a == "--late-pbr-clamp")       { p.late_pbr_clamp = true; }
         else if (a == "--dense-uv")             { p.dense_uv = true; }
+        else if (a == "--uv-pad")               { const char* v = need(a.c_str()); if (!v) return false; int x = atoi(v); if (x < 0 || x > 8) { fprintf(stderr, "--uv-pad must be 0..8\n"); return false; } p.uv_pad = x; }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
         else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false;

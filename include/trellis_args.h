@@ -47,6 +47,7 @@ struct TrellisParams {
     int64_t tex_seed = -1; // -1 continues the shape RNG stream, 0 is a valid independent seed
     bool reference_crop = false;
     bool dense_uv = false;
+    int uv_pad = 2;
     bool project_pbr = false;
     bool late_pbr_clamp = false;
     std::string save_shape, load_shape; // local CLI only
