@@ -11,6 +11,11 @@ namespace trellis {
 
 class TriBvh;
 
+constexpr int resolve_remesh_band(int res, int band) {
+    if (band > 0) return band;
+    return res <= 1024 ? 1 : res / 512;
+}
+
 // `bvh` must be built over (verts, faces). Returns an empty mesh on failure
 // (caller keeps the un-remeshed path).
 // `project_back` lerps each dual vertex toward its closest point on the input

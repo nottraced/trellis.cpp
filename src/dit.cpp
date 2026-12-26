@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -419,8 +420,11 @@ ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p
         ggml_cast(c, ggml_arange(c, 1.0f, hd, 2.0f), GGML_TYPE_I32)
     };
     PadMasks storage;
+    // Reusing masks keeps them live across blocks and increases peak VRAM.
+    const char* enable = std::getenv("TRELLIS_MASK_CACHE");
     const char* disable = std::getenv("TRELLIS_NO_MASK_CACHE");
-    PadMasks* masks = disable && *disable && *disable != '0' ? nullptr : &storage;
+    const bool disabled = disable && *disable && *disable != '0';
+    PadMasks* masks = enable && !std::strcmp(enable, "1") && !disabled ? &storage : nullptr;
     for (int i = 0; i < p.n_blocks; ++i) {
         h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, rows, masks, cache);
         if (i == 0) keep("after_block0", h);

@@ -14,6 +14,7 @@
 #include "multiview.h"
 #include "npy.h"
 #include "trellis_args.h"
+#include "remesh_dc.h"
 #include "shape_checkpoint.h"
 
 #include <cmath>
@@ -323,8 +324,14 @@ static void test_cli() {
               p.fa_fast == 2 && p.project_pbr && p.late_pbr_clamp, "parity flags");
         CHECK(!parse({"--tex-seed", "-1"}, p) && !parse({"--seed", "4294967296"}, p),
               "reject invalid seeds");
-        CHECK(parse({}, p) && p.tex_seed == -1 && !p.reference_crop && !p.dense_uv,
-              "legacy defaults");
+        CHECK(parse({}, p) && p.tex_seed == -1 && p.reference_crop && p.dense_uv &&
+              p.project_pbr && p.late_pbr_clamp && p.uv_pad == 0 &&
+              resolve_remesh_band(512, p.band) == 1 && resolve_remesh_band(1024, p.band) == 1 &&
+              resolve_remesh_band(1536, p.band) == 3, "quality defaults");
+        CHECK(parse({"--no-reference-crop", "--no-dense-uv", "--no-project-pbr",
+                     "--no-late-pbr-clamp", "--uv-pad", "2", "--band", "2"}, p) &&
+              !p.reference_crop && !p.dense_uv && !p.project_pbr && !p.late_pbr_clamp &&
+              p.uv_pad == 2 && resolve_remesh_band(1024, p.band) == 2, "quality overrides");
         ShapeCheckpoint a{2411423787u, 42, {{0,1,63}}, vector<float>(32, 1.25f), vector<float>(32, -2)};
         std::stringstream stream;
         a.write(stream);

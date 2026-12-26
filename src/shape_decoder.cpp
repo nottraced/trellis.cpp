@@ -104,12 +104,9 @@ static std::vector<float> decode_unet(const Model& m, const std::vector<float>& 
         if (getenv("TRELLIS_DBG_MEM"))
             fprintf(stderr, "    == stage %d: C=%d nblk=%d N=%d | host h=%.2f GB nbr=%.2f GB\n",
                     si, st.C, st.nblk, N, (double)h.size() * 4 / 1e9, (double)nbr.size() * 4 / 1e9);
-        {   // ConvNeXt stage. Once the full stage input itself reaches ~2 GiB, the old
-            // sparse_convnext concat chain multiplies that residency several-fold (the real
-            // stage-3 failure reserved 31.36 GB). Go straight to true chunk-local streaming
-            // for that case instead of deliberately provoking an OOM first. Smaller stages
-            // keep the fast whole-stage graph, with an allocation-failure fallback as a safety net.
-            size_t stream_at = 2ull * 1024 * 1024 * 1024;
+        {   // Stream larger ConvNeXt stages before the concat chain multiplies
+            // input residency. Smaller graphs still fall back on allocation failure.
+            size_t stream_at = (size_t)(0.3 * 1024 * 1024 * 1024);
             if (const char* e = getenv("TRELLIS_CONVNEXT_STREAM_GB")) {
                 const double gb = atof(e);
                 if (gb > 0.0) stream_at = (size_t)(gb * 1024.0 * 1024.0 * 1024.0);

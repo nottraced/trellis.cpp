@@ -45,11 +45,11 @@ struct TrellisParams {
                                 // ggml's own default is GGML_DEFAULT_N_THREADS == 4.
     uint32_t seed = 0;
     int64_t tex_seed = -1; // -1 continues the shape RNG stream, 0 is a valid independent seed
-    bool reference_crop = false;
-    bool dense_uv = false;
-    int uv_pad = 2;
-    bool project_pbr = false;
-    bool late_pbr_clamp = false;
+    bool reference_crop = true;
+    bool dense_uv = true;
+    int uv_pad = 0;
+    bool project_pbr = true;
+    bool late_pbr_clamp = true;
     std::string save_shape, load_shape; // local CLI only
 
     ModelFamily family = ModelFamily::Trellis;   // --model trellis|pixal3d
@@ -81,11 +81,7 @@ struct TrellisParams {
     bool texture  = true;       // texture flow + UV bake (else geometry-only)
     bool xatlas   = true;       // xatlas UV unwrap (else voxel-native box projection)
     int  band     = 0;          // narrow-band DC remesh band width (remesh_dc.h).
-                                //   0 = auto: scale with resolution (res/512) so the
-                                //   smoothing offset is resolution-independent — 1 @512,
-                                //   2 @1024 — which suppresses the res-1024 "outer-skin"
-                                //   speckle (issue #22). >0 forces that width (e.g. 1 for
-                                //   the thin-wall reference look, 2 for a thicker shell).
+                                //   0 = auto: 1 through 1024, res/512 above. >0 forces width.
     int  decim    = -1;         // decimation cluster grid   (-1 => per-cascade default)
     int  faces    = -1;         // QEM decimation face target (-1 => per-cascade default,
                                 //   see qem_face_target()). Only the default QEM path

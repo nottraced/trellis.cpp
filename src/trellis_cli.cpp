@@ -241,7 +241,7 @@ static void prepare_mesh(trellis::Mesh& mesh, int geom_res, const trellis::Trell
     post.fill = now() - pts; pts = now();
     post.bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F());
     post.bvh_time = now() - pts; pts = now();
-    int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
+    int remesh_band = trellis::resolve_remesh_band(geom_res, cfg.band);
     auto& rm = post.rm;
     rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(),
                                          post.bvh, geom_res, remesh_band);
@@ -288,7 +288,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         trellis::fill_small_holes(mesh.faces);
         trellis::TriBvh dbvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
                                                       mesh.faces.data(), mesh.F());
-        const int dband = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
+        const int dband = trellis::resolve_remesh_band(geom_res, cfg.band);
         trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
                                                           mesh.faces.data(), mesh.F(),
                                                           dbvh, geom_res, dband);

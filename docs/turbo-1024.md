@@ -11,18 +11,23 @@ trellis-cli input.png a.glb %BASE% --seed 2411423787 --band 1 --reference-crop -
 trellis-cli input.png b.glb %BASE% --band 1 --reference-crop --dense-uv --load-shape a.shape --tex-seed 42
 ```
 
-* Omit `--reference-crop` to retain the original margin and stb resizer.
-  With the flag, transparent images use a 1024 px long-side cap, alpha > 0.8
+* Use `--no-reference-crop` to retain the original margin and stb resizer.
+  By default, transparent images use a 1024 px long-side cap, alpha > 0.8
   crop, black composition and Lanczos-3, following the [Microsoft pipeline](https://github.com/microsoft/TRELLIS.2/blob/main/trellis2/pipelines/trellis2_image_to_3d.py).
   Opaque images keep the existing background model and matte cache.
-* `--band 1` uses a one-cell offset with no project-back. Compare against
-  `--band 2` (the 1024 default). Thin parts can become noisy. The band
+* `--band 1` (the 1024 default) uses a one-cell offset with no project-back. Compare against
+  `--band 2`. Thin parts can become noisy. The band
   affects geometry, not material opacity.
-* `--dense-uv` increases the internal xatlas estimate from 1024 to 2048
+* `--dense-uv` (on by default) increases the internal xatlas estimate from 1024 to 2048
   for 4K and larger textures. The final texture size stays unchanged.
   Check the unique texel coverage before inpainting, uncharted faces,
   fine seams and the time printed by the bake. `miss=0` alone says
   nothing about coverage.
+* Packing uses `--uv-pad 0` and BFS inpainting by default. Set
+  `TRELLIS_INPAINT_MODE=telea` to use Telea. Surface projection and late
+  PBR clipping can be disabled with `--no-project-pbr` and `--no-late-pbr-clamp`.
+* ConvNeXt streaming starts at 0.3 GiB (`TRELLIS_CONVNEXT_STREAM_GB`).
+  Set `TRELLIS_MASK_CACHE=1` to reuse FA masks at a higher VRAM cost.
 * `--normal-map on` adds a dense-shell BVH query and a tangent-space PNG.
   Inspect grazing light and thin feathers. The feature costs time and memory
   and can emphasize noise. It is off by default.

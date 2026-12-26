@@ -236,11 +236,11 @@ void print_usage(const char* argv0, bool server) {
         "                          =2 also dumps the per-op histogram of each graph)\n"
         "  -s, --seed N            RNG seed (0/default: random)\n"
         "      --tex-seed N        independent texture RNG (0..4294967295)\n"
-        "      --reference-crop    tight TRELLIS.2 alpha crop and Lanczos resize\n"
-        "      --project-pbr       project every texel to the original surface before sampling\n"
-        "      --late-pbr-clamp    clip PBR after interpolation, preserving raw values in dumps\n"
-        "      --dense-uv          increase xatlas packing density on 4K+ atlases\n"
-        "      --uv-pad N          xatlas island padding in packing grid pixels (0..8, default 2)\n"
+        "      --reference-crop    tight alpha crop + Lanczos (default, --no-reference-crop to disable)\n"
+        "      --project-pbr       project texels to the surface (default, --no-project-pbr to disable)\n"
+        "      --late-pbr-clamp    clip PBR after interpolation (default, --no-late-pbr-clamp to disable)\n"
+        "      --dense-uv          denser xatlas packing at 4K+ (default, --no-dense-uv to disable)\n"
+        "      --uv-pad N          xatlas island padding in packing grid pixels (0..8, default 0)\n"
         "      --save-shape PATH   save 1024 shape and texture noise (CLI, tex-res 1024)\n"
         "      --load-shape PATH   reuse shape, skip SS/shape flow (CLI, tex-res 1024)\n"
         "      --steps N           flow sampler steps (default 12). Lower is faster and\n"
@@ -259,9 +259,7 @@ void print_usage(const char* argv0, bool server) {
         "      --no-texture        geometry only\n"
         "      --xatlas            xatlas UV unwrap (default)\n"
         "      --box-uv            voxel-native box projection (faster)\n"
-        "      --band N            narrow-band DC remesh band width (default: auto —\n"
-        "                          res/512, i.e. 1 @512 / 2 @1024, which suppresses the\n"
-        "                          res-1024 outer-skin speckle; N forces that width)\n"
+        "      --band N            DC remesh band width (default 1 up to 1024, else res/512)\n"
         "      --faces N           QEM decimation face target, >= 1000 (default 300K @1024\n"
         "                          and @1536 / 150K @512). Lower = lighter asset, faster\n"
         "                          UV unwrap; e.g. 50000 for a game prop\n"
@@ -410,9 +408,13 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
             (a == "--save-shape" ? p.save_shape : p.load_shape) = v;
         }
         else if (a == "--reference-crop")       { p.reference_crop = true; }
+        else if (a == "--no-reference-crop")    { p.reference_crop = false; }
         else if (a == "--project-pbr")          { p.project_pbr = true; }
+        else if (a == "--no-project-pbr")       { p.project_pbr = false; }
         else if (a == "--late-pbr-clamp")       { p.late_pbr_clamp = true; }
+        else if (a == "--no-late-pbr-clamp")    { p.late_pbr_clamp = false; }
         else if (a == "--dense-uv")             { p.dense_uv = true; }
+        else if (a == "--no-dense-uv")          { p.dense_uv = false; }
         else if (a == "--uv-pad")               { const char* v = need(a.c_str()); if (!v) return false; int x = atoi(v); if (x < 0 || x > 8) { fprintf(stderr, "--uv-pad must be 0..8\n"); return false; } p.uv_pad = x; }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
