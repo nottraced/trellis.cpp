@@ -1039,14 +1039,18 @@ int trellis_run(const trellis::TrellisParams& settings) {
     trellis::ShapeCheckpoint checkpoint;
     const bool reuse = !cfg.load_shape.empty();
     if (reuse || !cfg.save_shape.empty()) {
+        const bool ok_1024 = cfg.cascade && cfg.hr_res == 1024 && cfg.tex_res == 1024;
+        const bool ok_512  = !cfg.cascade && (cfg.tex_res == 0 || cfg.tex_res == 512);
         if (cfg.family != trellis::ModelFamily::Trellis || cfg.direct3d || !cfg.texture ||
             !cfg.refine_mesh.empty() || !cfg.texture_mesh.empty() || cfg.bg_only ||
-            !cfg.cascade || cfg.hr_res != 1024 || cfg.tex_res != 1024 ||
-            (reuse && !cfg.save_shape.empty()))
-            throw std::runtime_error("use one of --save-shape/--load-shape with TRELLIS.2 image input, --res 1024 --tex-res 1024");
+            (!ok_1024 && !ok_512) || (reuse && !cfg.save_shape.empty()))
+            throw std::runtime_error("use one of --save-shape/--load-shape with TRELLIS.2 image input at --res 512 or --res 1024 --tex-res 1024");
         if (reuse) {
             std::ifstream in(cfg.load_shape, std::ios::binary);
             checkpoint.read(in);
+            const uint32_t expected_res = ok_1024 ? 1024u : 512u;
+            if (checkpoint.res != expected_res)
+                throw std::runtime_error("shape checkpoint resolution mismatch with requested --res");
             if (cfg.seed && cfg.seed != checkpoint.seed)
                 throw std::runtime_error("shape seed mismatch; change only --tex-seed on replay");
             cfg.seed = checkpoint.seed;
@@ -1632,11 +1636,11 @@ int trellis_run(const trellis::TrellisParams& settings) {
     trellis::ShapeOut so_tex;  // possible res-512 guide, including masks in original voxel order
     vector<float> lr_norm, lr_dn;            // LR (res-512) shape slat @res32 — reused for the res-512 tex path
     if (reuse) {
-        RES = 1024;
-        cs_dec = &cs1024;
+        RES = int(checkpoint.res);
+        cs_dec = RES == 1024 ? &cs1024 : &cs512;
         shc = std::move(checkpoint.coords);
         slat_norm = std::move(checkpoint.latent);
-        printf("[4/7] shape loaded from %s (%zu tokens)\n", cfg.load_shape.c_str(), shc.size());
+        printf("[4/7] shape loaded from %s (res=%d, %zu tokens)\n", cfg.load_shape.c_str(), RES, shc.size());
     } else if (refine) {
         // The reference refiner: quantize the mesh's fine coords to the latent grid (with the
         // token-budget backoff) and sample the shape SLAT there from pure noise, conditioned on the
@@ -1861,12 +1865,12 @@ int trellis_run(const trellis::TrellisParams& settings) {
             vector<float> texlat;
             auto initial = checkpoint.noise.empty() ? noise((size_t)32*tN) : std::move(checkpoint.noise);
             if (!cfg.save_shape.empty()) {
-                trellis::ShapeCheckpoint saved{run_seed, cfg.tex_seed, shc, slat_norm, initial};
+                trellis::ShapeCheckpoint saved{run_seed, cfg.tex_seed, shc, slat_norm, initial, uint32_t(RES)};
                 std::ofstream out(cfg.save_shape, std::ios::binary);
                 saved.write(out);
                 out.close();
                 if (!out) throw std::runtime_error("cannot finish writing shape checkpoint");
-                printf("      [shape] saved %s (%d tokens)\n", cfg.save_shape.c_str(), tN);
+                printf("      [shape] saved %s (res=%d, %d tokens)\n", cfg.save_shape.c_str(), RES, tN);
             }
 
             trellis::Model m = trellis::Model::load(tflow, gpu);

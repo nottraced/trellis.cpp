@@ -332,13 +332,26 @@ static void test_cli() {
                      "--no-late-pbr-clamp", "--uv-pad", "2", "--band", "2"}, p) &&
               !p.reference_crop && !p.dense_uv && !p.project_pbr && !p.late_pbr_clamp &&
               p.uv_pad == 2 && resolve_remesh_band(1024, p.band) == 2, "quality overrides");
-        ShapeCheckpoint a{2411423787u, 42, {{0,1,63}}, vector<float>(32, 1.25f), vector<float>(32, -2)};
+        ShapeCheckpoint a{2411423787u, 42, {{0,1,63}}, vector<float>(32, 1.25f), vector<float>(32, -2), 1024};
         std::stringstream stream;
         a.write(stream);
         ShapeCheckpoint b;
         b.read(stream);
-        CHECK(a.seed == b.seed && a.tex_seed == b.tex_seed && a.coords == b.coords &&
-              a.latent == b.latent && a.noise == b.noise, "shape checkpoint roundtrip");
+        CHECK(a.res == b.res && a.seed == b.seed && a.tex_seed == b.tex_seed && a.coords == b.coords &&
+              a.latent == b.latent && a.noise == b.noise, "shape checkpoint 1024 roundtrip");
+        ShapeCheckpoint a512{2411423787u, 7, {{0,1,31}}, vector<float>(32, 0.5f), vector<float>(32, -1), 512};
+        std::stringstream stream512;
+        a512.write(stream512);
+        ShapeCheckpoint b512;
+        b512.read(stream512);
+        CHECK(b512.res == 512 && b512.coords == a512.coords && b512.tex_seed == 7,
+              "shape checkpoint 512 roundtrip");
+        bool bad_512 = false;
+        try {
+            ShapeCheckpoint invalid{1u, -1, {{0,0,32}}, vector<float>(32, 0), vector<float>(32, 0), 512};
+            invalid.validate();
+        } catch (const std::runtime_error&) { bad_512 = true; }
+        CHECK(bad_512, "reject 512 coordinate outside 32^3");
         bool rejected = false;
         try {
             std::istringstream bad(stream.str().substr(0, stream.str().size()-1));
