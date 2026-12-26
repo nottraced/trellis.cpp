@@ -44,6 +44,10 @@ struct TrellisParams {
     int threads = 0;            // CPU backend thread count; 0 = auto (all cores).
                                 // ggml's own default is GGML_DEFAULT_N_THREADS == 4.
     uint32_t seed = 0;
+    int64_t tex_seed = -1; // -1 continues the shape RNG stream, 0 is a valid independent seed
+    bool reference_crop = false;
+    bool dense_uv = false;
+    std::string save_shape, load_shape; // local CLI only
 
     ModelFamily family = ModelFamily::Trellis;   // --model trellis|pixal3d
     // Pixal3D only. The projection needs the camera the image was "taken" with: upstream
@@ -172,6 +176,7 @@ void print_usage(const char* argv0, bool server);
 // (non-flag) positionals fill `image` then `output`. Returns false on a parse
 // error OR when --help was requested; check p.help to tell them apart.
 bool parse_args(int argc, char** argv, TrellisParams& p);
+bool parse_seed(const std::string& value, uint32_t& result);
 bool parse_camera_arg(const std::string& name, const char* value, TrellisParams& p, std::string& error);
 
 // Multi-view stage list ("ss,shape,tex", "all", "none") -> TrellisParams::mv_stages bits.

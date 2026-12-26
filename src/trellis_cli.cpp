@@ -18,6 +18,7 @@
 #include "gguf.h"   // flow_model_resolution: read a flow's config without loading its weights
 #include "ss_decoder.h"
 #include "shape_decoder.h"
+#include "shape_checkpoint.h"
 #include "dual_grid.h"
 #include "mesh_glb.h"
 #include "uv_bake.h"
@@ -132,7 +133,7 @@ static const float TEX_MEAN[32]={3.501659f,2.212398f,2.226094f,0.251093f,-0.0262
 static const float TEX_STD[32]={2.665652f,2.743913f,2.765121f,2.595319f,3.037293f,2.291316f,2.144656f,2.911822f,2.969419f,2.501689f,2.154811f,3.163343f,2.621215f,2.381943f,3.186697f,3.021588f,2.295916f,3.234985f,3.233086f,2.260140f,2.874801f,2.810596f,3.292720f,2.674999f,2.680878f,2.372054f,2.451546f,2.353556f,2.995195f,2.379849f,2.786195f,2.775190f};
 
 static std::vector<unsigned char> neural_cutout(const std::string& img, const std::string& models,
-        int gpu, bool cpu, int& size, const std::function<const trellis::Model&()>& load) {
+        int gpu, bool cpu, int& size, const std::function<const trellis::Model&()>& load, bool reference = false) {
     namespace cache = trellis::bg_cache;
     std::filesystem::path path;
     std::vector<float> logits;
@@ -146,7 +147,7 @@ static std::vector<unsigned char> neural_cutout(const std::string& img, const st
         printf("      [bg-cache] %s\n", logits.empty() ? "miss" : "hit");
     }
     const bool miss = logits.empty() && !path.empty();
-    auto result = trellis::birefnet_cutout(img, load, gpu < 0 ? 0 : gpu, size, logits);
+    auto result = trellis::birefnet_cutout(img, load, gpu < 0 ? 0 : gpu, size, logits, reference);
     if (miss && !result.empty()) cache::write(path, logits);
     return result;
 }
@@ -560,7 +561,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh, mesh.verts.data(), mesh.faces.data()};
         const std::vector<float> no_vp;
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
-                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp);
+                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv);
         if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox, nsp);
         dt_uv = now() - pts; pts = now();
         if (bm.ok()) {
@@ -572,7 +573,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                                         cfg.copyright.empty() ? nullptr : cfg.copyright.c_str(),
                                         /*use_webp=*/cfg.webp != 0,
                                         bm.nrm.empty() ? nullptr : bm.nrm.data(),
-                                        bm.tangents.empty() ? nullptr : bm.tangents.data());
+                                        bm.tangents.empty() ? nullptr : bm.tangents.data(), cfg.tex_seed);
             dt_glb = now() - pts;
             printf("  [post-time] weld=%.2fs fill=%.2fs bvh=%.2fs remesh=%.2fs clean=%.2fs decim=%.2fs post_decim=%.2fs nrm_bvh=%.2fs uv=%.2fs glb=%.2fs total=%.2fs\n",
                    post.weld, post.fill, post.bvh_time, post.remesh, post.clean, dt_decim, dt_post_decim, dt_nrm_bvh, dt_uv, dt_glb, now() - pt0 + post.cpu_bg);
@@ -633,7 +634,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
     const std::string& M = cfg.models;
     const int gpu = cfg.gpu;
     const bool F32 = cfg.f32;
-    std::mt19937 rng(run_seed);
+    std::mt19937 rng(cfg.tex_seed < 0 ? run_seed : uint32_t(cfg.tex_seed));
     std::normal_distribution<float> randn(0.f, 1.f);
     auto noise = [&](size_t n) { vector<float> v(n); for (auto& x : v) x = randn(rng); return v; };
 
@@ -1029,7 +1030,26 @@ static std::vector<std::array<int,3>> quantize_with_backoff(const std::vector<st
     }
 }
 
-int trellis_run(const trellis::TrellisParams& cfg) {
+int trellis_run(const trellis::TrellisParams& settings) {
+    auto cfg = settings;
+    trellis::ShapeCheckpoint checkpoint;
+    const bool reuse = !cfg.load_shape.empty();
+    if (reuse || !cfg.save_shape.empty()) {
+        if (cfg.family != trellis::ModelFamily::Trellis || cfg.direct3d || !cfg.texture ||
+            !cfg.refine_mesh.empty() || !cfg.texture_mesh.empty() || cfg.bg_only ||
+            !cfg.cascade || cfg.hr_res != 1024 || cfg.tex_res != 1024 ||
+            (reuse && !cfg.save_shape.empty()))
+            throw std::runtime_error("use one of --save-shape/--load-shape with TRELLIS.2 image input, --res 1024 --tex-res 1024");
+        if (reuse) {
+            std::ifstream in(cfg.load_shape, std::ios::binary);
+            checkpoint.read(in);
+            if (cfg.seed && cfg.seed != checkpoint.seed)
+                throw std::runtime_error("shape seed mismatch; change only --tex-seed on replay");
+            cfg.seed = checkpoint.seed;
+            if (cfg.tex_seed < 0) cfg.tex_seed = checkpoint.tex_seed;
+            else checkpoint.noise.clear();
+        }
+    }
     namespace fs = std::filesystem;
     fs::path retopo_driver, retopo_run;
     if (cfg.retopo) {
@@ -1095,6 +1115,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     // Unbuffered, not line-buffered: MSVCRT treats _IOLBF as full buffering, which
     // swallows stage progress when piped (e.g. under Lemonade) if the process crashes.
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (cfg.tex_seed >= 0) printf("[trellis] texture seed %lld\n", (long long)cfg.tex_seed);
     uint32_t run_seed = cfg.seed;
     if (run_seed == 0) {
         std::random_device rd;
@@ -1175,6 +1196,8 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     // shape / texture decoders, the remesh and the bake — is shared with TRELLIS.2; only how the
     // image enters each DiT changes. See pixal3d.h.
     const bool pix = cfg.family == trellis::ModelFamily::Pixal3D;
+    const bool reference = cfg.reference_crop && !pix && !cfg.direct3d &&
+                           cfg.family == trellis::ModelFamily::Trellis && cfg.texture_mesh.empty();
     // Both families live in ONE model directory. The flows and NAF are family-specific and carry
     // a `pixal3d_` prefix; the decoders, DINOv3 and BiRefNet are byte-identical between the two
     // and keep their plain names, so adding Pixal3D to an existing TRELLIS.2 set is 5 new files
@@ -1296,7 +1319,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             // highlights (min(RGB)>=232) as background, and conditioning the flow on an object
             // with punched-out highlights makes it generate HOLES right there (issue #1
             // follow-ups: helmet-crest and axe-edge highlights on assets/goblin.png).
-            if (trellis::image_has_alpha(img)) {
+            if (trellis::image_has_alpha(img, reference)) {
                 birefnet = false;
             } else {
                 FILE* bf = fopen((M + "/birefnet.gguf").c_str(), "rb");
@@ -1321,26 +1344,27 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                 cutout = neural_cutout(img, M, gpu, bg_on_cpu || bm_cpu, cut_sz, [&]() -> const trellis::Model& {
                     if (!bm_loaded) load_bm(bg_on_cpu);
                     return bm;
-                });
+                }, reference);
             } catch (const trellis::BirefnetAllocError& e) {
                 printf("      %s\n", e.what());
                 if (!bm_cpu) {
                     printf("      -> retrying BiRefNet on the CPU backend (same matte, slower)\n"); fflush(stdout);
-                    try { cutout = neural_cutout(img, M, gpu, true, cut_sz, [&]() -> const trellis::Model& { load_bm(true); return bm; }); }
+                    try { cutout = neural_cutout(img, M, gpu, true, cut_sz, [&]() -> const trellis::Model& { load_bm(true); return bm; }, reference); }
                     catch (const std::exception& e2) { printf("      %s\n", e2.what()); }
                 }
                 if (cutout.empty()) {
                     if (cfg.birefnet == 1) throw;   // explicit --bg-removal birefnet: report, don't substitute
                     printf("      -> falling back to the threshold matte; bright highlights may punch holes\n"); fflush(stdout);
-                    cutout = trellis::threshold_cutout(img, cut_sz);
+                    cutout = trellis::threshold_cutout(img, cut_sz, reference);
                 }
             }
             if (cutout.empty()) return 1;
         } else {
             printf("[1/6] preprocess %s%s (%s)\n", tag.c_str(), img.c_str(), cascade ? "1024 cascade" : "512");
-            cutout = trellis::threshold_cutout(img, cut_sz);
+            cutout = trellis::threshold_cutout(img, cut_sz, reference);
             if (cutout.empty()) return 1;
         }
+        printf("      [crop] %s %dx%d\n", reference ? "reference" : "legacy", cut_sz, cut_sz);
     }
     bm.free(); bm_loaded = false;
     dt_bg = now() - st_t; st_t = now();
@@ -1378,10 +1402,10 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     { trellis::Model m = trellis::Model::load(M + "/dinov3.gguf", gpu);
       try {
           for (int v = 0; v < V; ++v) {
-              { vector<float> chw = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 512);
+              { vector<float> chw = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 512, reference);
                 vd[v].dino = trellis::dinov3_encode(m, chw, 512); }
               if (cascade) {
-                  vector<float> chw1024 = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 1024);
+                  vector<float> chw1024 = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 1024, reference);
                   vd[v].dino1024 = trellis::dinov3_encode(m, chw1024, 1024);
               }
               if (v > 0) std::vector<unsigned char>().swap(vd[v].cutout);
@@ -1470,7 +1494,9 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     vector<std::array<int,3>> refine_fine;
     const int refine_R = cascade ? cfg.hr_res : 512;
     st_t = now();
-    if (refine) {
+    if (reuse) {
+        printf("[3/6] sparse structure skipped (shape checkpoint)\n");
+    } else if (refine) {
         printf("[3/6] voxelize the input mesh @res%d (sparse-structure flow skipped)\n", refine_R);
         const double tv = now();
         trellis::DualGrid dg = trellis::mesh_to_flexible_dual_grid(refine_in.verts.data(), refine_in.V(),
@@ -1598,7 +1624,13 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     const CondSet* cs_dec = &cs512;          // conds used by the HR shape + tex flows
     trellis::ShapeOut so_tex;  // possible res-512 guide, including masks in original voxel order
     vector<float> lr_norm, lr_dn;            // LR (res-512) shape slat @res32 — reused for the res-512 tex path
-    if (refine) {
+    if (reuse) {
+        RES = 1024;
+        cs_dec = &cs1024;
+        shc = std::move(checkpoint.coords);
+        slat_norm = std::move(checkpoint.latent);
+        printf("[4/7] shape loaded from %s (%zu tokens)\n", cfg.load_shape.c_str(), shc.size());
+    } else if (refine) {
         // The reference refiner: quantize the mesh's fine coords to the latent grid (with the
         // token-budget backoff) and sample the shape SLAT there from pure noise, conditioned on the
         // view(s). One stage, at the flow of the requested resolution.
@@ -1820,6 +1852,15 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             const int tS = tex_lr ? 512 : 1024;
             const int tnaf = tex_lr ? 256 : 1024;
             vector<float> texlat;
+            auto initial = checkpoint.noise.empty() ? noise((size_t)32*tN) : std::move(checkpoint.noise);
+            if (!cfg.save_shape.empty()) {
+                trellis::ShapeCheckpoint saved{run_seed, cfg.tex_seed, shc, slat_norm, initial};
+                std::ofstream out(cfg.save_shape, std::ios::binary);
+                saved.write(out);
+                out.close();
+                if (!out) throw std::runtime_error("cannot finish writing shape checkpoint");
+                printf("      [shape] saved %s (%d tokens)\n", cfg.save_shape.c_str(), tN);
+            }
 
             trellis::Model m = trellis::Model::load(tflow, gpu);
             ModelGuard flow_guard{m};
@@ -1843,9 +1884,9 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                 const int rr = blend.ref_norm() ? flow_model_resolution(tflow) : 0;
                 const vector<float> w = trellis::view_weights_sparse(tcoords, tgrid, views, blend, rr);
                 log_weights("tex", w);
-                texlat = trellis::sample_flow_mv(fwd, noise((size_t)32*tN), make_mv(tcs, w, tN), sp);  // [32,tN]
+                texlat = trellis::sample_flow_mv(fwd, std::move(initial), make_mv(tcs, w, tN), sp);  // [32,tN]
             } else {
-                texlat = trellis::sample_flow(fwd, noise((size_t)32*tN),
+                texlat = trellis::sample_flow(fwd, std::move(initial),
                              trellis::FlowCond(tcond, pix ? pc.proj.data()     : nullptr),
                              trellis::FlowCond(tneg,  nullptr), sp);  // [32,tN]
             }
@@ -1861,6 +1902,10 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                     pbr[(size_t)i*6 + k] = cl(pbr[(size_t)k + 6*i] * 0.5f + 0.5f);
             return pbr;
         };
+        if (cfg.tex_seed >= 0) {
+            rng.seed(uint32_t(cfg.tex_seed));
+            randn.reset();
+        }
         const auto texture_rng = rng;
         pbr6 = decode_texture(mixed);
         const int Mv = (int)pbr_coords->size();

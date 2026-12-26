@@ -31,7 +31,8 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
                         const unsigned char* base_rgba, const unsigned char* mr_rgba, int T,
                         bool double_sided = false, int64_t seed = -1, const char* copyright = nullptr,
                         bool use_webp = true,
-                        const unsigned char* nrm_rgba = nullptr, const float* tangents = nullptr);
+                        const unsigned char* nrm_rgba = nullptr, const float* tangents = nullptr,
+                        int64_t tex_seed = -1);
 
 // Debug helper: binary little-endian PLY in raw TRELLIS space (no axis swap).
 // colors: optional [V*3] float RGB in [0,1] -> written as uchar red/green/blue per vertex.

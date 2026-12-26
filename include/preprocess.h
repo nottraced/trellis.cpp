@@ -12,11 +12,12 @@ std::vector<float> preprocess_image(const std::string& path, int S = 512);
 
 // Non-neural background removal: existing alpha if present, else white-bg threshold;
 // bbox-crop + premultiply on transparent black -> square RGBA uint8 cutout (size in `sz`).
-std::vector<unsigned char> threshold_cutout(const std::string& path, int& sz);
+// reference selects TRELLIS.2's 1024 cap, tight alpha crop and Lanczos resampling.
+std::vector<unsigned char> threshold_cutout(const std::string& path, int& sz, bool reference = false);
 
 // True when the image carries a real (not all-opaque) alpha channel, i.e. it is
 // pre-matted and needs no background removal.
-bool image_has_alpha(const std::string& path);
+bool image_has_alpha(const std::string& path, bool reference = false);
 
 // BiRefNet background removal: run the matte, restore it to the source aspect ratio, then
 // bbox-crop and premultiply -> square RGBA uint8 cutout
@@ -24,9 +25,9 @@ bool image_has_alpha(const std::string& path);
 std::vector<unsigned char> birefnet_cutout(const std::string& path, const Model& bm, int gpu, int& sz);
 // A populated logits buffer skips inference and model loading; a miss fills the buffer.
 std::vector<unsigned char> birefnet_cutout(const std::string& path, const std::function<const Model&()>& load,
-                                          int gpu, int& sz, std::vector<float>& logits);
+                                          int gpu, int& sz, std::vector<float>& logits, bool reference = false);
 // Resize a square RGB/RGBA-uint8 cutout to SxS, ImageNet-normalize -> [3,S,S] torch CHW.
-std::vector<float> normalize_cutout(const std::vector<unsigned char>& rgb, int sz, int S);
+std::vector<float> normalize_cutout(const std::vector<unsigned char>& rgb, int sz, int S, bool reference = false);
 
 // Resize a square RGB-uint8 cutout to SxS and scale to [0,1] WITHOUT ImageNet normalization
 // -> [3,S,S] torch CHW. The NAF guide branch (Pixal3D) consumes the raw [0,1] image, not the

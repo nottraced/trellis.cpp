@@ -117,7 +117,7 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces,
 // else from interpolated per-vertex PBR; dilates seams.
 BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
                   const std::vector<float>& pbr6, int texsize, const VoxelPbr* vox = nullptr,
-                  const NormalSource* nsrc = nullptr);
+                  const NormalSource* nsrc = nullptr, bool dense_uv = false);
 
 // Voxel-native box (cube) projection atlas — no xatlas, no chart computation. Faces are
 // assigned to the axis-aligned plane (of 6) along which they are visible, with a second-layer

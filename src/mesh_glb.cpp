@@ -82,7 +82,7 @@ static std::string generated_timestamp_utc() {
     return std::string(buf);
 }
 
-static std::string asset_extras_json(int64_t seed) {
+static std::string asset_extras_json(int64_t seed, int64_t tex_seed = -1) {
     std::string extras;
     const bool have_commit = TRELLIS_GIT_COMMIT[0] != 0;
     const bool have_dirty = TRELLIS_GIT_DIRTY != 0;
@@ -90,7 +90,7 @@ static std::string asset_extras_json(int64_t seed) {
     const bool have_timestamp = TRELLIS_BUILD_TIMESTAMP[0] != 0;
     const std::string generated = generated_timestamp_utc();
     const bool have_generated = !generated.empty();
-    if (seed < 0 && !have_commit && !have_dirty && !have_backend && !have_timestamp && !have_generated) {
+    if (seed < 0 && tex_seed < 0 && !have_commit && !have_dirty && !have_backend && !have_timestamp && !have_generated) {
         return extras;
     }
 
@@ -108,6 +108,10 @@ static std::string asset_extras_json(int64_t seed) {
         std::snprintf(seed_buf, sizeof(seed_buf), "\"seed\":%lld", (long long) seed);
         append_sep();
         extras += seed_buf;
+    }
+    if (tex_seed >= 0) {
+        append_sep();
+        extras += "\"tex_seed\":" + std::to_string(tex_seed);
     }
     if (have_commit) {
         append_sep();
@@ -376,7 +380,7 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
                         const int32_t* faces, int64_t F,
                         const unsigned char* base_rgba, const unsigned char* mr_rgba, int T,
                         bool double_sided, int64_t seed, const char* copyright, bool use_webp,
-                        const unsigned char* nrm_rgba, const float* tangents) {
+                        const unsigned char* nrm_rgba, const float* tangents, int64_t tex_seed) {
     // rotate positions (x,z,-y) + min/max
     std::vector<float> pos((size_t)V*3);
     float mn[3]={FLT_MAX,FLT_MAX,FLT_MAX}, mx[3]={-FLT_MAX,-FLT_MAX,-FLT_MAX};
@@ -443,7 +447,7 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
     bin.insert(bin.end(), pngM.begin(), pngM.end()); pad4(bin); const uint32_t offN=(uint32_t)bin.size();
     if (has_nrm) { bin.insert(bin.end(), pngN.begin(), pngN.end()); pad4(bin); }
 
-    const std::string asset_meta = asset_extras_json(seed);
+    const std::string asset_meta = asset_extras_json(seed, tex_seed);
     const std::string generator = generator_label();
     const std::string asset_copyright = asset_copyright_json(copyright);
 

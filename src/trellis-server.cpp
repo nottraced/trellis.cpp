@@ -162,7 +162,24 @@ bool retopo_driver_available() {
 // Field overrides shared by every endpoint that runs the pipeline. Returns false (with a 400
 // already set on `res`) on an invalid value.
 bool apply_common_fields(const httplib::Request& req, trellis::TrellisParams& p, httplib::Response& res) {
-    if (req.has_file("seed")) p.seed = (uint32_t) atoi(req.get_file_value("seed").content.c_str());
+    for (const char* key : {"seed", "tex_seed"}) {
+        if (!req.has_file(key)) continue;
+        uint32_t value;
+        if (!trellis::parse_seed(req.get_file_value(key).content, value)) {
+            bad_request(res, std::string(key) + " must be 0..4294967295");
+            return false;
+        }
+        if (std::string(key) == "seed") p.seed = value;
+        else p.tex_seed = value;
+    }
+    for (const char* key : {"reference_crop", "dense_uv"}) {
+        if (!req.has_file(key)) continue;
+        bool& flag = std::string(key) == "reference_crop" ? p.reference_crop : p.dense_uv;
+        if (!parse_bool_str(req.get_file_value(key).content, flag)) {
+            bad_request(res, std::string(key) + " must be on or off");
+            return false;
+        }
+    }
     if (req.has_file("resolution")) p.set_res(atoi(req.get_file_value("resolution").content.c_str()));
     if (req.has_file("bg_removal")) {
         const std::string& bg = req.get_file_value("bg_removal").content;
@@ -781,6 +798,10 @@ int main(int argc, char** argv) {
         return base.help ? 0 : 1;
     }
 
+    if (!base.save_shape.empty() || !base.load_shape.empty()) {
+        fprintf(stderr, "--save-shape and --load-shape are local CLI options only\n");
+        return 1;
+    }
     JobQueue queue;
     httplib::Server svr;
 

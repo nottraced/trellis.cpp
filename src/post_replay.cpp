@@ -4,7 +4,8 @@
 // post-processing.
 //
 //   post-replay <dump.bin|triangles.obj> <out.glb> [--box-uv] [--faces N] [--atlas T]
-//               [--decim GRID] [--no-weld] [--no-fill]
+//               [--decim GRID] [--no-weld] [--no-fill] [--no-audit]
+//               [--band N] [--dense-uv] [--normal-map on|off]
 //               [--keep-components] [--dump-geometry mesh.obj]
 //               [--quad-match-output mesh.obj | --quad-safe-output mesh.obj]
 //               [--quad-refine-output quads.obj] [--quad-refine-forced ids.txt]
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
     const char* quad_source_cover_dump = nullptr;
     bool quad_refine_qualified = false;
     bool quad_match_safe = false;
+    bool dense_uv = false, normal_map = false, audit_edges = true;
     bool boxuv = false, do_weld = true, do_fill = true, do_bake = true, do_remesh = true, do_snap = true;
     bool keep_components = false, shape_flips = false, shape_smooth = false;
     float shape_min_angle = 1.0f;
@@ -88,6 +90,13 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--box-uv") boxuv = true;
+        else if (a == "--dense-uv") dense_uv = true;
+        else if (a == "--no-audit") audit_edges = false;
+        else if (a == "--normal-map" && i+1 < argc) {
+            const std::string mode = argv[++i];
+            if (mode != "on" && mode != "off") return 1;
+            normal_map = mode == "on";
+        }
         else if (a == "--faces" && i+1 < argc) faces_target = atoi(argv[++i]);
         else if (a == "--atlas" && i+1 < argc) atlas = atoi(argv[++i]);
         else if (a == "--decim" && i+1 < argc) decim = atoi(argv[++i]);
@@ -222,10 +231,10 @@ int main(int argc, char** argv) {
     double t = now();
     if (do_weld) trellis::weld_vertices(verts, faces, nullptr, 1.0f / ((float)geometry_res * 8.0f));
     printf("  [weld %.1fs]\n", now()-t); t = now();
-    audit("weld", faces);
+    if (audit_edges) audit("weld", faces);
     if (do_fill) trellis::fill_small_holes(faces);
     printf("  [fill %.1fs]\n", now()-t); t = now();
-    audit("fill_small_holes", faces);
+    if (audit_edges) audit("fill_small_holes", faces);
 
     trellis::TriBvh bvh = trellis::TriBvh::build(verts.data(), (int64_t)verts.size()/3,
                                                  faces.data(), (int64_t)faces.size()/3);
@@ -236,15 +245,15 @@ int main(int argc, char** argv) {
         rm = trellis::remesh_narrow_band_dc(verts.data(), (int64_t)verts.size()/3,
                                             faces.data(), (int64_t)faces.size()/3, bvh, geometry_res, effective_band);
         printf("  [remesh %.1fs]\n", now()-t); t = now();
-        audit("remesh", rm.faces);
+        if (audit_edges) audit("remesh", rm.faces);
         // match the CLI: clean degenerates/unify winding, drop floater components
         if (rm.F() > 0) {
             trellis::clean_mesh(rm.V(), rm.faces);
-            audit("clean_mesh", rm.faces);
+            if (audit_edges) audit("clean_mesh", rm.faces);
             if (!keep_components) {
                 int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
                 printf("  [clean+drop %.1fs] dropped=%d\n", now()-t, ndrop); t = now();
-                audit("drop_components", rm.faces);
+                if (audit_edges) audit("drop_components", rm.faces);
             }
         }
     }
@@ -257,22 +266,22 @@ int main(int argc, char** argv) {
     else {
         // match the CLI: faithful QEM port (not the old meshopt/FQMS decimate_simplify)
         trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, faces_target, dv, df);
-        audit("decimate_qem", df);
+        if (audit_edges) audit("decimate_qem", df);
         if (!std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
             !std::getenv("TRELLIS_QEM_COLLISION_GUARD")) {
             if (do_weld) {
                 trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)geometry_res * 8.0f));
-                audit("weld2", df);
+                if (audit_edges) audit("weld2", df);
             }
             if (do_fill) {
                 trellis::fill_small_holes(df);
-                audit("fill2", df);
+                if (audit_edges) audit("fill2", df);
             }
         }
         if (!keep_components) {
             int ndrop2 = trellis::drop_small_components(dv, df, 0.03f);
             if (ndrop2) printf("  dropped %d more comps\n", ndrop2);
-            audit("drop2", df);
+            if (audit_edges) audit("drop2", df);
         }
     }
     printf("  [decimate %.1fs]\n", now()-t); t = now();
@@ -280,13 +289,13 @@ int main(int argc, char** argv) {
         auto result = trellis::flip_skinny_triangles(dv,df,shape_min_angle);
         printf("  shape_flips: accepted=%d collisions=%d swept=%d\n",
                result.flips,result.collision_rejections,result.swept_rejections);
-        audit("shape_flips",df);
+        if (audit_edges) audit("shape_flips",df);
     }
     if (shape_smooth) {
         auto result = trellis::smooth_skinny_triangles(dv,df,shape_min_angle,shape_max_move);
         printf("  shape_smooth: moved=%d collisions=%d max_displacement=%.9g\n",
                result.moved,result.collision_rejections,result.maximum_displacement);
-        audit("shape_smooth",df);
+        if (audit_edges) audit("shape_smooth",df);
     }
     if (quad_match_dump) {
 #ifdef TRELLIS_HAVE_QUAD_MATCHING
@@ -537,21 +546,35 @@ int main(int argc, char** argv) {
     }
     if (!do_bake) { printf("(--no-bake) done\n"); return 0; }
 
+    trellis::TriBvh dense;
+    trellis::NormalSource source;
+    if (normal_map) {
+        if (rm.F() == 0) { fprintf(stderr, "--normal-map on needs remeshing\n"); return 1; }
+        dense = trellis::TriBvh::build(rm.verts.data(), rm.V(), rm.faces.data(), rm.F());
+        source = {&dense, rm.verts.data(), rm.faces.data(), 32.f / geometry_res};
+        printf("  [normal BVH %.1fs]\n", now()-t); t = now();
+    }
+    const auto* nsrc = normal_map ? &source : nullptr;
     VoxelPbr vox{&coords, &pbr6, res, do_snap ? &bvh : nullptr,
                  do_snap ? verts.data() : nullptr, do_snap ? faces.data() : nullptr};
     const std::vector<float> no_vp;
     trellis::BakedMesh bm = boxuv
-        ? trellis::uv_box_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox)
-        : trellis::uv_bake(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox);
+        ? trellis::uv_box_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc)
+        : trellis::uv_bake(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc, dense_uv);
     if (!boxuv && !bm.ok())
-        bm = trellis::uv_chart_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox);
+        bm = trellis::uv_chart_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc);
     printf("  [bake %.1fs]\n", now()-t);
     if (!bm.ok()) { fprintf(stderr, "bake failed\n"); return 1; }
     printf("  [audit] bake: faces in=%zu out=%zu (dropped %lld)\n",
            df.size()/3, bm.faces.size()/3, (long long)(df.size()/3) - (long long)(bm.faces.size()/3));
-    trellis::write_glb_textured(out, bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
+    if (!trellis::write_glb_textured(out, bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
                                 bm.faces.data(), (int64_t)bm.faces.size()/3, bm.base.data(), bm.mr.data(), bm.T,
-                                /*double_sided=*/rm.F() == 0);
+                                /*double_sided=*/rm.F() == 0, -1, nullptr, true,
+                                bm.nrm.empty() ? nullptr : bm.nrm.data(),
+                                bm.tangents.empty() ? nullptr : bm.tangents.data())) {
+        fprintf(stderr, "cannot write %s\n", out);
+        return 1;
+    }
     printf("wrote %s (atlas %d)\n", out, bm.T);
     return 0;
 }

@@ -1,6 +1,7 @@
 #include "trellis_args.h"
 
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,12 @@
 #include <stdexcept>
 
 namespace trellis {
+
+bool parse_seed(const std::string& value, uint32_t& result) {
+    auto end = value.data() + value.size();
+    auto r = std::from_chars(value.data(), end, result);
+    return r.ec == std::errc{} && r.ptr == end;
+}
 
 bool parse_camera_arg(const std::string& name, const char* value, TrellisParams& p, std::string& error) {
     char* end = nullptr;
@@ -227,7 +234,12 @@ void print_usage(const char* argv0, bool server) {
         "  -v, --verbose           per-stage timings, graph node counts, and a heartbeat\n"
         "                          while a backend compute is running (TRELLIS_VERBOSE=1;\n"
         "                          =2 also dumps the per-op histogram of each graph)\n"
-        "  -s, --seed N            RNG seed                     (default 42)\n"
+        "  -s, --seed N            RNG seed (0/default: random)\n"
+        "      --tex-seed N        independent texture RNG (0..4294967295)\n"
+        "      --reference-crop    tight TRELLIS.2 alpha crop and Lanczos resize\n"
+        "      --dense-uv          increase xatlas packing density on 4K+ atlases\n"
+        "      --save-shape PATH   save 1024 shape and texture noise (CLI, tex-res 1024)\n"
+        "      --load-shape PATH   reuse shape, skip SS/shape flow (CLI, tex-res 1024)\n"
         "      --steps N           flow sampler steps (default 12). Lower is faster and\n"
         "                          rougher; useful for backend bring-up, where a CPU and\n"
         "                          an NPU run at the same N stay directly comparable.\n"
@@ -378,18 +390,23 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   else { fprintf(stderr, "[trellis] --sched expects on or off\n"); return false; } }
         else if (a == "--vulkan-fallback")      { p.vulkan_fallback = 1; }
         else if (a == "--no-vulkan-fallback")   { p.vulkan_fallback = 0; }
-        else if (a == "-s" || a == "--seed")    { const char* v = need(a.c_str()); if (!v) return false;
-                                                  if (!v[0] || v[0] == '-') {
-                                                      fprintf(stderr, "[trellis] --seed must be an integer in 0..4294967295\n");
-                                                      return false;
-                                                  }
-                                                  char* end = nullptr; errno = 0;
-                                                  const unsigned long long s = std::strtoull(v, &end, 10);
-                                                  if (end == v || *end || errno == ERANGE || s > UINT32_MAX) {
-                                                      fprintf(stderr, "[trellis] --seed must be an integer in 0..4294967295\n");
-                                                      return false;
-                                                  }
-                                                  p.seed = (uint32_t)s; }
+        else if (a == "-s" || a == "--seed" || a == "--tex-seed") {
+            const char* v = need(a.c_str());
+            uint32_t seed;
+            if (!v || !parse_seed(v, seed)) {
+                fprintf(stderr, "[trellis] %s expects an integer in 0..4294967295\n", a.c_str());
+                return false;
+            }
+            if (a == "--tex-seed") p.tex_seed = seed;
+            else p.seed = seed;
+        }
+        else if (a == "--save-shape" || a == "--load-shape") {
+            const char* v = need(a.c_str());
+            if (!v || !*v) return false;
+            (a == "--save-shape" ? p.save_shape : p.load_shape) = v;
+        }
+        else if (a == "--reference-crop")       { p.reference_crop = true; }
+        else if (a == "--dense-uv")             { p.dense_uv = true; }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
         else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false;

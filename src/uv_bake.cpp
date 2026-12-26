@@ -969,7 +969,7 @@ BakedMesh uv_chart_project(const std::vector<float>& verts, int V, const std::ve
 
 BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
                   const std::vector<float>& pbr6, int texsize, const VoxelPbr* vox,
-                  const NormalSource* nsrc) {
+                  const NormalSource* nsrc, bool dense_uv) {
     BakedMesh out;
     std::unique_ptr<VoxSampler> vs;
     if (vox && vox->ok()) vs.reset(new VoxSampler(*vox));
@@ -1301,6 +1301,9 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     // handled by the inpaint (as in the reference).
     xatlas::PackOptions po;
     po.padding = 2;
+    // Scale up the internal packing grid for large bakes. xatlas still grows
+    // a single atlas (texelsPerUnit=0). Keep the two-pixel island guard.
+    if (dense_uv && texsize >= 4096) po.resolution = 2048;
     xatlas::PackCharts(atlas, po);
     dt_uv_pack = uv_now() - tuv_s;
     tuv_s = uv_now();
@@ -1589,6 +1592,10 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     if (!owner.empty()) bake_normals(out, owner, *nsrc);
     dt_uv_normal = uv_now() - tuv_s;
     tuv_s = uv_now();
+    const auto covered = std::count(mask.begin(), mask.end(), uint8_t(1));
+    printf("  [uv-coverage] %lld/%zu texels (%.2f%%), packing grid=%u\n",
+           (long long)covered, mask.size(), 100.0 * covered / mask.size(),
+           po.resolution ? po.resolution : 1024u);
     telea_inpaint(out.base, out.mr, mask, T, 3, 1);
     dt_uv_inpaint = uv_now() - tuv_s;
     printf("  [uv-time] prep=%.2fs chart=%.2fs pack=%.2fs reindex=%.2fs raster=%.2fs normal=%.2fs inpaint=%.2fs total=%.2fs\n",

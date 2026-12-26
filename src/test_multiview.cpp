@@ -14,6 +14,7 @@
 #include "multiview.h"
 #include "npy.h"
 #include "trellis_args.h"
+#include "shape_checkpoint.h"
 
 #include <cmath>
 #include <cstdio>
@@ -302,6 +303,30 @@ static bool parse(vector<string> args, TrellisParams& p) {
 }
 
 static void test_cli() {
+    {
+        TrellisParams p;
+        CHECK(parse({"--tex-seed", "0", "--seed", "4294967295", "--reference-crop",
+                     "--dense-uv", "--save-shape", "a.shape", "--tex-res", "1024"}, p) &&
+              p.seed == UINT32_MAX && p.tex_seed == 0 && p.reference_crop && p.dense_uv &&
+              p.save_shape == "a.shape", "independent texture seed and quality options");
+        CHECK(!parse({"--tex-seed", "-1"}, p) && !parse({"--seed", "4294967296"}, p),
+              "reject invalid seeds");
+        CHECK(parse({}, p) && p.tex_seed == -1 && !p.reference_crop && !p.dense_uv,
+              "legacy defaults");
+        ShapeCheckpoint a{2411423787u, 42, {{0,1,63}}, vector<float>(32, 1.25f), vector<float>(32, -2)};
+        std::stringstream stream;
+        a.write(stream);
+        ShapeCheckpoint b;
+        b.read(stream);
+        CHECK(a.seed == b.seed && a.tex_seed == b.tex_seed && a.coords == b.coords &&
+              a.latent == b.latent && a.noise == b.noise, "shape checkpoint roundtrip");
+        bool rejected = false;
+        try {
+            std::istringstream bad(stream.str().substr(0, stream.str().size()-1));
+            b.read(bad);
+        } catch (const std::runtime_error&) { rejected = true; }
+        CHECK(rejected, "reject truncated shape data");
+    }
     struct S { const char* in; bool ok; const char* path; float az, el; };
     const S specs[] = {
         { "a.png", true, "a.png", 0, 0 },
