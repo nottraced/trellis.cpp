@@ -156,16 +156,49 @@ std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolut
         for (int a = 0; a < 3; ++a)
             centered[3 * i + a] = (coarse.verts[3 * i + a] - mid[a]) * norm_s;
 
-    float scale = 1.0f;
-    for (;;) {
-        auto coords = voxelize_patches_once(centered, coarse.faces, scale, resolution, patch_size);
-        if (coords.empty())
-            throw std::runtime_error("d3d_mesh_patches: no occupied patches produced");
-        if ((int)coords.size() <= max_tokens) return coords;
-        if (scale < 1.0f / (float)(resolution - 1))
-            throw std::runtime_error("d3d_mesh_patches: cannot fit mesh within max_tokens");
-        scale *= 0.99f;
+    auto coords = voxelize_patches_once(centered, coarse.faces, 1.0f, resolution, patch_size);
+    if (coords.empty())
+        throw std::runtime_error("d3d_mesh_patches: no occupied patches produced");
+    if ((int)coords.size() <= max_tokens) return coords;
+
+    const float min_scale = 1.0f / (float)(resolution - 1);
+    float lo_s = min_scale, hi_s = 1.0f;
+    float best_scale = 0.0f;
+    std::vector<std::array<int, 3>> best_coords;
+    printf("      [d3d] stage %d^3: %zu patches > max_tokens (%d); binary-searching scale\n",
+           resolution, coords.size(), max_tokens);
+    std::fflush(stdout);
+    for (int it = 0; it < 12; ++it) {
+        if (hi_s - lo_s < 0.01f * hi_s && !best_coords.empty()) break;
+        const float mid_s = 0.5f * (lo_s + hi_s);
+        auto c = voxelize_patches_once(centered, coarse.faces, mid_s, resolution, patch_size);
+        if (c.empty()) {
+            lo_s = mid_s;
+            continue;
+        }
+        if ((int)c.size() <= max_tokens) {
+            best_scale = mid_s;
+            best_coords = std::move(c);
+            lo_s = mid_s;
+        } else {
+            hi_s = mid_s;
+        }
     }
+    if (best_coords.empty()) {
+        auto c = voxelize_patches_once(centered, coarse.faces, min_scale, resolution, patch_size);
+        if (c.empty())
+            throw std::runtime_error("d3d_mesh_patches: no occupied patches produced");
+        if ((int)c.size() <= max_tokens) {
+            best_scale = min_scale;
+            best_coords = std::move(c);
+        } else {
+            throw std::runtime_error("d3d_mesh_patches: cannot fit mesh within max_tokens");
+        }
+    }
+    printf("      [d3d] stage %d^3: fitted scale=%.4f -> %zu patches (<= %d)\n",
+           resolution, best_scale, best_coords.size(), max_tokens);
+    std::fflush(stdout);
+    return best_coords;
 }
 
 Mesh d3d_sparse_mc(const std::vector<float>& sdf,

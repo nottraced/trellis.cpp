@@ -919,6 +919,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         auto patch_coords = trellis::d3d_mesh_patches(cur_mesh, p.resolution, p.patch_size, cfg.d3d_max_tokens);
         printf("      stage %d^3: depth=%d C_dec=%d patches=%zu (max_tokens=%d) image=%d\n",
                p.resolution, p.depth, p.decoder_hidden_size, patch_coords.size(), cfg.d3d_max_tokens, p.image_size);
+        fflush(stdout);
 
         vector<float> cond;
         {
