@@ -650,7 +650,34 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
     int tex_res = cfg.tex_res > 0 ? cfg.tex_res : (cfg.hr_res >= 1024 ? 1024 : 512);
     if (tex_res != 512 && tex_res != 1024) tex_res = 512;
 
+    const std::string retopo_dual_post = (retopo_run / "dual-high.post").string();
+    const char* dual_pbr_path = cfg.retopo_dual_pbr ? retopo_dual_post.c_str() : std::getenv("TRELLIS_DUMP_DUAL_PBR_POST");
+    const bool want_dual_pbr = dual_pbr_path && *dual_pbr_path;
+
+    // Overlap CPU prepare_mesh() with GPU shape_enc / DINOv3 / tex_flow / tex_dec once
+    // voxelization finishes reading `mesh`. Declared before `worker` so destructor joins first.
+    MeshPost post;
+    std::future<void> worker;
+    const bool can_overlap = !cfg.retopo && !cfg.retopo_dual_pbr && cfg.dump_post.empty()
+        && !want_dual_pbr && !env_on("TRELLIS_NO_OVERLAP") && !std::getenv("TRELLIS_DUMP_DECMESH")
+        && !std::getenv("TRELLIS_DUMP_POST") && !std::getenv("TRELLIS_DUMP_DUAL_PBR_POST")
+        && !std::getenv("TRELLIS_STOP_AFTER_POST_DUMP");
+    auto start_prepare_overlap = [&]() {
+        if (!can_overlap || worker.valid()) return;
+        try {
+            worker = std::async(std::launch::async, [&mesh, &post, &cfg, geom_res] {
+                trellis::post_log::Capture capture(post.log);
+                const double start = now();
+                prepare_mesh(mesh, geom_res, cfg, post, nullptr, nullptr);
+                post.cpu_bg = now() - start;
+            });
+        } catch (const std::system_error&) {
+            // Thread resources unavailable. Fall back to serial prepare_mesh in export.
+        }
+    };
+
     auto encode_and_decode_pbr = [&](int tres, trellis::ShapeLatent& out_enc, std::vector<float>& out_pbr) -> bool {
+        const bool may_retry_512 = (tres == 1024 && cfg.tex_res <= 0 && !cfg.retopo_dual_pbr);
         printf("[tex 1/4] voxelize mesh to flexible dual grid @res%d (V=%d F=%d)\n", tres, mesh.V(), mesh.F());
         trellis::DualGrid dg = trellis::mesh_to_flexible_dual_grid(
             mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), tres, /*coords_only=*/false);
@@ -659,6 +686,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
             return false;
         }
         printf("      dual-grid surface voxels @res%d = %zu\n", tres, dg.coords.size());
+        if (!may_retry_512) start_prepare_overlap();
 
         printf("[tex 2/4] FlexiDualGrid shape_enc -> shape SLAT\n");
         {
@@ -669,7 +697,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
         printf("      encoded SLAT tokens @res%d (grid %d) = %zu (fine=%zu)\n",
                tres, tres / 16, out_enc.coords.size(), out_enc.fine_coords.size());
 
-        if (tres == 1024 && cfg.tex_res <= 0 && !cfg.retopo_dual_pbr && (int)out_enc.coords.size() > cfg.max_tokens) {
+        if (may_retry_512 && (int)out_enc.coords.size() > cfg.max_tokens) {
             printf("      %zu tokens > max_tokens (%d); retrying texturing @res512\n", out_enc.coords.size(), cfg.max_tokens);
             tres = 512;
             tex_res = 512;
@@ -680,6 +708,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
             m.free();
             printf("      encoded SLAT tokens @res512 = %zu (fine=%zu)\n", out_enc.coords.size(), out_enc.fine_coords.size());
         }
+        start_prepare_overlap();
 
         printf("[tex 3/4] DINOv3@%d + texture SLAT flow + PBR decode\n", tres);
         vector<float> cond;
@@ -743,11 +772,9 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
     vector<float> pbr6;
     if (!encode_and_decode_pbr(tex_res, enc, pbr6)) return 1;
 
-    const std::string retopo_dual_post = (retopo_run / "dual-high.post").string();
-    const char* dual_pbr_path = cfg.retopo_dual_pbr ? retopo_dual_post.c_str() : std::getenv("TRELLIS_DUMP_DUAL_PBR_POST");
     trellis::ShapeLatent enc_dual;
     vector<float> dual_pbr6;
-    if (dual_pbr_path && *dual_pbr_path) {
+    if (want_dual_pbr) {
         if (tex_res != 512) {
             fprintf(stderr, "[trellis] dual PBR requires --tex-res 512 for primary PBR (got %d)\n", tex_res);
             return 1;
@@ -755,6 +782,13 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
         rng = texture_rng;
         printf("[tex dual] decoding secondary 1024 PBR volume on the same geometry\n");
         if (!encode_and_decode_pbr(1024, enc_dual, dual_pbr6)) return 1;
+    }
+
+    const bool overlap = worker.valid();
+    if (overlap) {
+        worker.get();
+        printf("%s  [post-time] cpu_bg=%.2fs\n", post.log.c_str(), post.cpu_bg);
+        fflush(stdout);
     }
 
     printf("[tex 4/4] postprocess + %s -> %s\n",
@@ -767,7 +801,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
                                 1024, dual_pbr_path, no_colors, cfg,
                                 /*pix=*/false, /*refine_norm=*/nullptr,
                                 retopo_driver, retopo_run, run_seed, t0,
-                                /*allow_untextured_fallback=*/false);
+                                /*allow_untextured_fallback=*/false, overlap ? &post : nullptr);
 }
 
 // Run Direct3D-V3 sparse voxel geometry pipeline (+ optional TRELLIS.2 PBR texturing).
