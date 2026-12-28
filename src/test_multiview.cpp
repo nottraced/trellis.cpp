@@ -417,9 +417,11 @@ static void test_cli() {
     }
     CHECK(parse({ "a.png", "--model", "pixal3d", "--view", "b.png:180" }, p) && resolve_views(p, vs, err) && vs.size() == 2,
           "pixal3d multi-view accepted");
-    p.mv_stages = 1;
-    CHECK(resolve_views(p, vs, err), "pixal3d ss accepted");
-    for (unsigned mask : {0u, 2u, 3u, 4u, 5u, 6u}) {
+    for (unsigned mask : {1u, 2u, 3u, 7u}) {
+        p.mv_stages = mask;
+        CHECK(resolve_views(p, vs, err), "pixal3d supported stages %u", mask);
+    }
+    for (unsigned mask : {0u, 4u, 5u, 6u}) {
         p.mv_stages = mask;
         CHECK(!resolve_views(p, vs, err), "pixal3d unsupported stages %u", mask);
     }

@@ -103,6 +103,8 @@ struct TrellisParams {
     float gsh = 7.5f;           // shape-SLAT guidance strength
     bool voxply = false;        // dump out/myvox.ply              (debug)
     bool dump_slat = false;     // dump /tmp/hr_slat.bin           (debug)
+    std::string dump_ss64;      // --dump-ss64 PATH: dump raw 64^3 SS float32 logits before 2^3 pooling
+    bool drop_floor_slabs = false; // --drop-floor-slabs: drop thin disconnected bottom-plane slabs
     bool dump_bg = false;       // also write the bg-removal cutout as <out>_cutout.png
     bool dump_tex = false;      // also write <out>_base.png / _normal.png (or TRELLIS_DUMP_TEX=1)
     std::string dump_post;      // write the raw decoded mesh + sparse PBR volume to this

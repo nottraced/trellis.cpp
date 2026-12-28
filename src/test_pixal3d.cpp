@@ -10,13 +10,18 @@
 //   trellis-test-pixal3d
 #include "pixal3d.h"
 #include "flow_runner.h"
+#include "ss_decoder.h"
 #include "trellis_args.h"
+#include "uv_bake.h"
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -334,6 +339,249 @@ int main() {
     for (float el : {-95.0f, 95.0f, std::numeric_limits<float>::quiet_NaN()}) {
         try { (void)trellis::pixal3d_camera_view(cam, 0.0f, el, 0.0f); ++bad; }
         catch (const std::invalid_argument&) {}
+    }
+
+    // ---------------------------------------------------------------- Shape MV 512 accumulator + schedule
+    {
+        std::vector<std::vector<float>> feats(4, std::vector<float>(1029 * 1024));
+        for (int v = 0; v < 4; ++v)
+            for (size_t i = 0; i < feats[v].size(); ++i)
+                feats[v][i] = (float)(v + 1) * 0.25f + (float)((i / 1024) % 97) * 0.01f + (float)(i % 1024) * 1e-4f;
+        const std::vector<std::array<int,3>> coords = {
+            { 16, 16, 16 }, // center
+            {  0,  0,  0 }, // corner
+            { 31, 31, 31 }, // out-of-frame on rotated views (border clamped)
+            {  8, 24,  4 },
+        };
+        std::vector<trellis::Pixal3DView> views;
+        std::vector<trellis::ProjCond> per_view;
+        const float azs[4] = { 0.0f, 90.0f, 180.0f, 270.0f };
+        for (int v = 0; v < 4; ++v) {
+            const auto vc = trellis::pixal3d_camera_view(cam, azs[v], 0.0f);
+            views.push_back({ feats[v], vc, nullptr });
+            per_view.push_back(trellis::pixal3d_proj_cond(feats[v], 512, 32, 2048, vc, &coords, nullptr, nullptr, 512));
+        }
+
+        // Single-view identity at proj_ch=2048.
+        const auto single = trellis::pixal3d_proj_multiview({ views[0] }, 512, 32, 2048, &coords, nullptr, 512);
+        if (single.proj_ch != 2048 || single.n_global != 5 ||
+            single.global != per_view[0].global || single.proj != per_view[0].proj) {
+            printf("  FAIL: Shape MV single-view identity\n");
+            ++bad;
+        }
+
+        // 4-view arithmetic mean (LR half, HR half, global CLS+4reg, border clamp included).
+        const auto mv = trellis::pixal3d_proj_multiview(views, 512, 32, 2048, &coords, nullptr, 512);
+        if (mv.proj_ch != 2048 || mv.global.size() != 5 * 1024 || mv.proj.size() != coords.size() * 2048) {
+            printf("  FAIL: Shape MV output dimensions\n");
+            ++bad;
+        } else {
+            for (size_t i = 0; i < mv.global.size(); ++i) {
+                float s = 0.0f;
+                for (int v = 0; v < 4; ++v) s += per_view[v].global[i];
+                if (std::fabs(mv.global[i] - s / 4.0f) > 1e-6f) {
+                    printf("  FAIL: Shape MV global mean mismatch at %zu\n", i);
+                    ++bad; break;
+                }
+            }
+            for (size_t i = 0; i < mv.proj.size(); ++i) {
+                float s = 0.0f;
+                for (int v = 0; v < 4; ++v) s += per_view[v].proj[i];
+                if (std::fabs(mv.proj[i] - s / 4.0f) > 1e-6f) {
+                    printf("  FAIL: Shape MV proj mean mismatch at %zu\n", i);
+                    ++bad; break;
+                }
+            }
+        }
+        try { (void)trellis::pixal3d_proj_multiview({}, 512, 32, 2048, &coords, nullptr, 512); ++bad; }
+        catch (const std::invalid_argument&) {}
+
+        // Official Shape MV sampler schedule: 12 steps, CFG=7.5, rescale=0.5, gi=[0.6,1.0], rescale_t=3 -> 21 forwards.
+        trellis::SamplerParams sp;
+        sp.steps = 12;
+        sp.guidance_strength = 7.5f;
+        sp.guidance_rescale = 0.5f;
+        sp.gi0 = 0.6f;
+        sp.gi1 = 1.0f;
+        sp.rescale_t = 3.0f;
+        sp.sigma_min = 1e-5f;
+        int pos = 0, neg = 0;
+        const std::vector<float> zeros(mv.global.size(), 0.0f);
+        auto fwd = [&](const std::vector<float>& x, float, const trellis::FlowCond& c) {
+            if (c.proj == mv.proj.data() && c.cond == mv.global.data()) ++pos;
+            else if (!c.proj && c.cond == zeros.data()) ++neg;
+            else ++bad;
+            return x;
+        };
+        trellis::sample_flow(fwd, {1, 2, 3, 4}, {mv.global.data(), mv.proj.data()},
+                             {zeros.data(), nullptr}, sp);
+        if (pos != 12 || neg != 9) {
+            printf("  FAIL: Shape MV forwards %d + %d (expected 12 + 9 = 21)\n", pos, neg);
+            ++bad;
+        }
+    }
+
+    // ---------------------------------------------------------------- CLI parsing for Shape MV, floor slabs, ss64 dump
+    {
+        auto parse = [](std::initializer_list<const char*> args, trellis::TrellisParams& out) {
+            std::vector<char*> argv;
+            argv.reserve(args.size());
+            for (const char* s : args) argv.push_back(const_cast<char*>(s));
+            return trellis::parse_args((int)argv.size(), argv.data(), out);
+        };
+        trellis::TrellisParams p;
+        if (!parse({"trellis-cli", "f.png", "o.glb", "--model", "pixal3d",
+                    "--view", "r.png:90", "--mv-stages", "ss,shape",
+                    "--drop-floor-slabs", "--dump-ss64", "/tmp/test_ss64.bin"}, p)) {
+            printf("  FAIL: parse_args rejected valid Shape MV flags\n");
+            ++bad;
+        } else {
+            std::vector<trellis::ViewSpec> vs;
+            std::string err;
+            if (p.mv_stages != 3 || !p.drop_floor_slabs || p.dump_ss64 != "/tmp/test_ss64.bin" ||
+                !trellis::resolve_views(p, vs, err) || vs.size() != 2) {
+                printf("  FAIL: parsed Shape MV flags mismatch (mv=%u slab=%d dump=%s err=%s)\n",
+                       p.mv_stages, (int)p.drop_floor_slabs, p.dump_ss64.c_str(), err.c_str());
+                ++bad;
+            }
+        }
+        for (const char* ok_stage : {"ss", "shape", "ss,shape", "all"}) {
+            trellis::TrellisParams q;
+            std::vector<trellis::ViewSpec> vs;
+            std::string err;
+            if (!parse({"trellis-cli", "f.png", "o.glb", "--model", "pixal3d",
+                        "--view", "r.png:90", "--mv-stages", ok_stage}, q) ||
+                !trellis::resolve_views(q, vs, err)) {
+                printf("  FAIL: Pixal3D should accept --mv-stages %s (%s)\n", ok_stage, err.c_str());
+                ++bad;
+            }
+        }
+        for (const char* bad_stage : {"tex", "ss,tex", "shape,tex", "none"}) {
+            trellis::TrellisParams q;
+            std::vector<trellis::ViewSpec> vs;
+            std::string err;
+            if (!parse({"trellis-cli", "f.png", "o.glb", "--model", "pixal3d",
+                        "--view", "r.png:90", "--mv-stages", bad_stage}, q) ||
+                trellis::resolve_views(q, vs, err)) {
+                printf("  FAIL: Pixal3D should reject --mv-stages %s\n", bad_stage);
+                ++bad;
+            }
+        }
+        trellis::TrellisParams def;
+        if (def.drop_floor_slabs || !def.dump_ss64.empty()) {
+            printf("  FAIL: --drop-floor-slabs and --dump-ss64 must default off/empty\n");
+            ++bad;
+        }
+    }
+
+    // ---------------------------------------------------------------- drop_floor_slabs unit tests
+    {
+        auto add_box = [](std::vector<float>& v, std::vector<int32_t>& f,
+                          float x0, float y0, float z0, float x1, float y1, float z1,
+                          bool extra_faces = false) {
+            const int b = (int)(v.size() / 3);
+            const float pts[8][3] = {
+                {x0,y0,z0}, {x1,y0,z0}, {x1,y1,z0}, {x0,y1,z0},
+                {x0,y0,z1}, {x1,y0,z1}, {x1,y1,z1}, {x0,y1,z1},
+            };
+            for (auto& pt : pts) { v.push_back(pt[0]); v.push_back(pt[1]); v.push_back(pt[2]); }
+            const int32_t tris[12][3] = {
+                {0,2,1},{0,3,2}, {4,5,6},{4,6,7},
+                {0,1,5},{0,5,4}, {2,3,7},{2,7,6},
+                {0,4,7},{0,7,3}, {1,2,6},{1,6,5},
+            };
+            for (auto& t : tris) { f.push_back(b+t[0]); f.push_back(b+t[1]); f.push_back(b+t[2]); }
+            if (extra_faces) {
+                // Attach a small cap pyramid sharing vertex b+2 so this is unambiguously the main component.
+                const int tip = (int)(v.size() / 3);
+                v.push_back((x0+x1)*0.5f); v.push_back(y1); v.push_back((z0+z1)*0.5f);
+                f.push_back(b+2); f.push_back(b+3); f.push_back(tip);
+                f.push_back(b+3); f.push_back(b+7); f.push_back(tip);
+                f.push_back(b+7); f.push_back(b+6); f.push_back(tip);
+                f.push_back(b+6); f.push_back(b+2); f.push_back(tip);
+            }
+        };
+        auto add_slab = [](std::vector<float>& v, std::vector<int32_t>& f,
+                           float x0, float z0, float x1, float z1, float y0, float y1) {
+            const int b = (int)(v.size() / 3);
+            v.insert(v.end(), {x0,y0,z0, x1,y0,z0, x1,y0,z1, x0,y0,z1,
+                               x0,y1,z0, x1,y1,z0, x1,y1,z1, x0,y1,z1});
+            // Top+bottom horizontal quads joined by one thin side quad -> 1 connected thin slab.
+            f.insert(f.end(), {b+0,b+1,b+2, b+0,b+2,b+3, b+4,b+6,b+5, b+4,b+7,b+6,
+                               b+0,b+4,b+5, b+0,b+5,b+1});
+        };
+
+        std::vector<float> v; std::vector<int32_t> f;
+        add_box(v, f, -0.2f, 0.0f, -0.2f, 0.2f, 1.0f, 0.2f, true);   // main body (16 faces, H=1.0)
+        add_slab(v, f, -0.3f, -0.3f, 0.3f, 0.3f, 0.002f, 0.006f);     // thin bottom slab (6 faces -> DROP)
+        add_box(v, f, -0.4f, 0.0f, -0.4f, 0.4f, 0.05f, 0.4f, false);  // thick pedestal (12 faces -> KEEP)
+        // Small vertical wall inside bottom 10% (mean |ny| = 0 -> KEEP)
+        const int wb = (int)(v.size() / 3);
+        v.insert(v.end(), {0.42f,0.0f,0.0f, 0.48f,0.0f,0.0f, 0.48f,0.008f,0.0f, 0.42f,0.008f,0.0f});
+        f.insert(f.end(), {wb+0,wb+1,wb+2, wb+0,wb+2,wb+3});
+        // Two unreferenced stray vertices (must be compacted)
+        v.insert(v.end(), {9.0f, -5.0f, 9.0f, -9.0f, 5.0f, -9.0f});
+
+        auto v2 = v; auto f2 = f;
+        const auto st = trellis::drop_floor_slabs(v2, f2);
+        if (st.components_total != 4 || st.components_dropped != 1 || st.faces_dropped != 6 ||
+            st.unreferenced_verts_dropped != 10 || f2.size() / 3 != 30) {
+            printf("  FAIL: drop_floor_slabs geom (tot=%d drop=%d fdrop=%d udrop=%d F=%zu)\n",
+                   st.components_total, st.components_dropped, st.faces_dropped,
+                   st.unreferenced_verts_dropped, f2.size() / 3);
+            ++bad;
+        }
+
+        // Mask-gated: keep slab when 50% (<=60%) of its vertices are unsupported.
+        auto v3 = v; auto f3 = f;
+        const auto st_keep = trellis::drop_floor_slabs(v3, f3, [](const float* p) {
+            return p[0] >= 0.0f; // half of symmetric slab supported
+        });
+        if (st_keep.components_dropped != 0 || st_keep.unreferenced_verts_dropped != 2 || f3.size() / 3 != 36) {
+            printf("  FAIL: drop_floor_slabs mask keep (drop=%d udrop=%d F=%zu)\n",
+                   st_keep.components_dropped, st_keep.unreferenced_verts_dropped, f3.size() / 3);
+            ++bad;
+        }
+
+        // Mask-gated: drop slab when 100% (>60%) of its vertices are unsupported.
+        auto v4 = v; auto f4 = f;
+        const auto st_drop = trellis::drop_floor_slabs(v4, f4, [](const float* p) {
+            return p[1] > 0.02f; // bottom slab unsupported
+        });
+        if (st_drop.components_dropped != 1 || st_drop.faces_dropped != 6 || f4.size() / 3 != 30) {
+            printf("  FAIL: drop_floor_slabs mask drop (drop=%d fdrop=%d F=%zu)\n",
+                   st_drop.components_dropped, st_drop.faces_dropped, f4.size() / 3);
+            ++bad;
+        }
+    }
+
+    // ---------------------------------------------------------------- dump_ss64_logits unit test
+    {
+        std::vector<float> logits(64 * 64 * 64, -1.0f);
+        logits[((10 * 64) + 6) * 64 + 12] = 2.5f;  // y64=6 -> y32=3
+        logits[((10 * 64) + 7) * 64 + 12] = 1.5f;  // y64=7 -> same y32=3
+        logits[((20 * 64) + 8) * 64 + 14] = 3.0f;  // y64=8 -> y32=4
+        const auto c32 = trellis::ss_coords(logits, 64, 32);
+        const std::string pbin = "/tmp/trellis_test_ss64.bin";
+        const std::string pmeta = pbin + ".json";
+        std::string derr;
+        if (c32.size() != 2 || !trellis::dump_ss64_logits(pbin, logits, c32, &derr)) {
+            printf("  FAIL: dump_ss64_logits (%s)\n", derr.c_str());
+            ++bad;
+        } else {
+            std::ifstream in(pbin, std::ios::binary | std::ios::ate);
+            const auto sz = in.tellg();
+            std::ifstream mj(pmeta);
+            const std::string meta((std::istreambuf_iterator<char>(mj)), std::istreambuf_iterator<char>());
+            if (sz != (std::streamoff)(64 * 64 * 64 * sizeof(float)) ||
+                meta.find("\"n64\": 3") == std::string::npos ||
+                meta.find("\"n32\": 2") == std::string::npos) {
+                printf("  FAIL: dump_ss64_logits output check (sz=%lld)\n", (long long)sz);
+                ++bad;
+            }
+        }
+        std::remove(pbin.c_str());
+        std::remove(pmeta.c_str());
     }
 
     printf(bad ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", bad);

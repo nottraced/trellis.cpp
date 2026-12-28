@@ -7,6 +7,7 @@
 #include "ggml-alloc.h"
 
 #include <array>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
 
@@ -139,6 +140,74 @@ std::vector<std::array<int,3>> ss_coords(const std::vector<float>& logits, int s
             if (active) out.push_back({x, y, z});
         }
     return out;
+}
+
+bool dump_ss64_logits(const std::string& path,
+                      const std::vector<float>& logits,
+                      const std::vector<std::array<int,3>>& coords32,
+                      std::string* err) {
+    constexpr int S = 64, R = 32;
+    constexpr size_t expected = (size_t)S * S * S;
+    if (logits.size() != expected) {
+        if (err) *err = "dump-ss64: expected 64^3 logits, got " + std::to_string(logits.size());
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        if (err) *err = "dump-ss64: cannot open " + path + " for writing";
+        return false;
+    }
+    const size_t nw = std::fwrite(logits.data(), sizeof(float), logits.size(), f);
+    const bool closed = std::fclose(f) == 0;
+    if (nw != logits.size() || !closed) {
+        if (err) *err = "dump-ss64: failed writing " + path;
+        return false;
+    }
+
+    std::array<size_t, S> n64_y{};
+    std::array<size_t, R> n32_y{};
+    size_t n64 = 0;
+    for (int x = 0; x < S; ++x)
+        for (int y = 0; y < S; ++y)
+            for (int z = 0; z < S; ++z)
+                if (logits[((size_t)x * S + y) * S + z] > 0.0f) {
+                    ++n64_y[(size_t)y];
+                    ++n64;
+                }
+    for (const auto& c : coords32)
+        if (c[1] >= 0 && c[1] < R) ++n32_y[(size_t)c[1]];
+
+    const std::string meta_path = path + ".json";
+    FILE* mf = std::fopen(meta_path.c_str(), "w");
+    if (mf) {
+        std::fprintf(mf,
+                     "{\n"
+                     "  \"res\": 64,\n"
+                     "  \"out_res\": 32,\n"
+                     "  \"layout\": \"xyz\",\n"
+                     "  \"dtype\": \"float32\",\n"
+                     "  \"bytes\": %zu,\n"
+                     "  \"n64\": %zu,\n"
+                     "  \"n32\": %zu,\n"
+                     "  \"n64_by_y\": [",
+                     expected * sizeof(float), n64, coords32.size());
+        for (int y = 0; y < S; ++y) std::fprintf(mf, "%s%zu", y ? ", " : "", n64_y[(size_t)y]);
+        std::fprintf(mf, "],\n  \"n32_by_y\": [");
+        for (int y = 0; y < R; ++y) std::fprintf(mf, "%s%zu", y ? ", " : "", n32_y[(size_t)y]);
+        std::fprintf(mf, "]\n}\n");
+        std::fclose(mf);
+    }
+
+    std::printf("      [dump-ss64] %s (N64=%zu, N32=%zu, raw float32 [64,64,64] xyz; meta=%s)\n",
+                path.c_str(), n64, coords32.size(), meta_path.c_str());
+    std::printf("      [dump-ss64] N32 by Y:");
+    for (int y = 0; y < R; ++y)
+        if (n32_y[(size_t)y]) std::printf(" y%d=%zu", y, n32_y[(size_t)y]);
+    std::printf("\n      [dump-ss64] N64 by Y (low 0..15):");
+    for (int y = 0; y < 16; ++y)
+        if (n64_y[(size_t)y]) std::printf(" y%d=%zu", y, n64_y[(size_t)y]);
+    std::printf("\n");
+    return true;
 }
 
 } // namespace trellis

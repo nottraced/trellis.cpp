@@ -807,6 +807,12 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             return 1;
         }
         printf("      coarse mesh V=%d F=%d\n", cur_mesh.V(), cur_mesh.F());
+        if (cfg.drop_floor_slabs) {
+            const auto st = trellis::drop_floor_slabs(cur_mesh.verts, cur_mesh.faces);
+            printf("      [drop-floor-slabs] comps=%d dropped=%d faces_dropped=%d unref_verts_dropped=%d -> V=%d F=%d\n",
+                   st.components_total, st.components_dropped, st.faces_dropped,
+                   st.unreferenced_verts_dropped, cur_mesh.V(), cur_mesh.F());
+        }
     } else {
         printf("[d3d 2/4] generate Stage-1 coarse mesh via TRELLIS.2 res-512\n");
         std::mt19937 rng(run_seed);
@@ -1185,22 +1191,42 @@ int trellis_run(const trellis::TrellisParams& settings) {
         }
     }
     const int V = (int)views.size();
-    const bool pix_mv = pix && V > 1;
-    const std::string ss_path = M + (pix_mv ? "/pixal3d_ss_flow_mv.gguf" :
+    const bool pix_mv_ss = pix && V > 1 && ((cfg.mv_stages & 1u) != 0);
+    // Keep default --mv-stages all (7) and ss (1) on the existing SS-only Sprint3D path.
+    const bool pix_mv_shape = pix && V > 1 && cfg.mv_stages != 7 && ((cfg.mv_stages & 2u) != 0);
+    const bool pix_mv = pix_mv_ss || pix_mv_shape;
+    const std::string ss_path = M + (pix_mv_ss ? "/pixal3d_ss_flow_mv.gguf" :
                                      pix ? "/pixal3d_ss_flow.gguf" : "/ss_flow.gguf");
-    // Only TRELLIS.2 blends velocities. Pixal3D fuses SS inputs once before sampling.
+    const std::string shape_mv_path = M + "/pixal3d_shape_flow_512_mv.gguf";
+    // Only TRELLIS.2 blends velocities. Pixal3D fuses per-view features once before sampling.
     auto mv_on = [&](unsigned bit) { return !pix && V > 1 && (cfg.mv_stages & bit) != 0; };
     if (pix_mv) {
-        if (!cfg.bg_only && !std::ifstream(ss_path, std::ios::binary)) {
-            fprintf(stderr, "[trellis] Pixal3D multi-view requires a readable %s\n", ss_path.c_str());
+        if (pix_mv_ss && !cfg.bg_only && !std::ifstream(ss_path, std::ios::binary)) {
+            fprintf(stderr, "[trellis] Pixal3D multi-view SS requires a readable %s\n", ss_path.c_str());
             return 1;
         }
+        if (pix_mv_shape) {
+            if (cfg.res_explicit && cfg.cascade) {
+                fprintf(stderr, "[trellis] Pixal3D multi-view shape currently supports --res 512 only\n");
+                return 1;
+            }
+            if (!cfg.bg_only && !std::ifstream(shape_mv_path, std::ios::binary)) {
+                fprintf(stderr, "[trellis] Pixal3D multi-view shape requires a readable %s\n", shape_mv_path.c_str());
+                return 1;
+            }
+        }
         if (!cfg.res_explicit) cfg.set_res(512);
-        if (!cfg.cascade) {
+        if (pix_mv_ss && !pix_mv_shape && !cfg.cascade) {
             if (!cfg.shape_steps) cfg.shape_steps = 1;
             if (!cfg.gsh_explicit) cfg.gsh = 1.0f;
         }
-        printf("[mv] Pixal3D SS averages %d views, shape and texture use view 0\n", V);
+        if (pix_mv_shape) {
+            printf("[mv] Pixal3D %s averages %d views, shape 512 averages %d views (steps=%d, gsh=%.2f)\n",
+                   pix_mv_ss ? "SS" : "SS(view 0)", V, V,
+                   trellis::stage_steps(cfg.shape_steps, cfg.steps), cfg.gsh);
+        } else {
+            printf("[mv] Pixal3D SS averages %d views, shape and texture use view 0\n", V);
+        }
     } else if (V > 1) {
         printf("[mv] %d views, front-axis %s, tau %.2f, yaw offset %.1f, stages%s%s%s\n", V,
                trellis::front_axis_name(blend.front), blend.temperature, blend.yaw_offset,
@@ -1311,8 +1337,10 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // BirefnetAllocError it is reloaded on the CPU backend (same matte, slower) and, in auto
     // mode, the threshold matte is the last resort. Model has no destructor: every exit path
     // below frees it (a leaked load used to cost the next retry its memory).
-    struct ViewData { std::vector<unsigned char> cutout; int cut_sz = 0; vector<float> dino, dino1024; };
+    struct ViewMask { std::vector<unsigned char> alpha; int sz = 0; };
+    struct ViewData { std::vector<unsigned char> cutout; int cut_sz = 0; vector<float> dino, dino1024, guide; };
     std::vector<ViewData> vd(V);
+    std::vector<ViewMask> mv_masks;
     const bool bg_on_cpu = backend_is_htp(requested_backend);
     trellis::Model bm;
     bool bm_loaded = false, bm_cpu = false;
@@ -1408,11 +1436,26 @@ int trellis_run(const trellis::TrellisParams& settings) {
     }
 
     // Raw [0,1] guides for NAF. The DINOv3 branch wants the ImageNet-normalized tensor; NAF's
-    // image encoder wants the unnormalized one, so both are kept. (Only view 0 uses NAF.)
+    // image encoder wants the unnormalized one, so both are kept. Shape MV needs one guide per view.
     vector<float> guide, guide1024;
     if (pix && cfg.naf) {
-        guide = trellis::cutout_to_chw01(vd[0].cutout, vd[0].cut_sz, 512);
+        const int n_guides = pix_mv_shape ? V : 1;
+        for (int v = 0; v < n_guides; ++v)
+            vd[v].guide = trellis::cutout_to_chw01(vd[v].cutout, vd[v].cut_sz, 512);
+        guide = vd[0].guide;
         if (cascade) guide1024 = trellis::cutout_to_chw01(vd[0].cutout, vd[0].cut_sz, 1024);
+    }
+    if (pix && cfg.drop_floor_slabs && V > 1) {
+        mv_masks.resize(V);
+        for (int v = 0; v < V; ++v) {
+            const int sz = vd[v].cut_sz;
+            if (sz > 0 && vd[v].cutout.size() == (size_t)sz * sz * 4) {
+                mv_masks[v].sz = sz;
+                mv_masks[v].alpha.resize((size_t)sz * sz);
+                for (size_t i = 0; i < (size_t)sz * sz; ++i)
+                    mv_masks[v].alpha[i] = vd[v].cutout[i * 4 + 3];
+            }
+        }
     }
 
     printf("[2/6] DINOv3 conditioning%s\n", V > 1 ? (" (" + std::to_string(V) + " views)").c_str() : "");
@@ -1555,7 +1598,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
         // The sparse-structure DiT is dense at 16^3, and Pixal3D's SS stage projects a 16^3 grid,
         // so its proj tokens line up one-to-one with the DiT tokens in the same x-major order.
         trellis::ProjCond pc;
-        if (pix_mv) {
+        if (pix_mv_ss) {
             if (p.proj_ch != 1024) throw std::runtime_error("Pixal3D MV SS requires 1024 projection channels");
             vector<trellis::Pixal3DView> inputs;
             for (int v = 0; v < V; ++v)
@@ -1575,7 +1618,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             z = trellis::sample_flow_mv(fwd, noise(8*4096), make_mv(cs512, w, 4096), sp);  // [8,4096]
         } else {
             z = trellis::sample_flow(fwd, noise(8*4096),
-                    trellis::FlowCond(pix_mv ? pc.global.data() : cond.data(), pix ? pc.proj.data() : nullptr),
+                    trellis::FlowCond(pix_mv_ss ? pc.global.data() : cond.data(), pix ? pc.proj.data() : nullptr),
                     trellis::FlowCond(neg.data(),  nullptr), sp);  // [8,4096] ne0=8
         }
         run.reset(); m.free();
@@ -1591,6 +1634,13 @@ int trellis_run(const trellis::TrellisParams& settings) {
         trellis::g_backend = saved_backend;
         vector<float> logits = trellis::ss_decode(d, zdec); d.free();
         coords = trellis::ss_coords(logits, 64, 32);
+        if (!cfg.dump_ss64.empty()) {
+            std::string derr;
+            if (!trellis::dump_ss64_logits(cfg.dump_ss64, logits, coords, &derr)) {
+                fprintf(stderr, "[trellis] %s\n", derr.c_str());
+                return 1;
+            }
+        }
     }
     if (cfg.voxply) { FILE*f=fopen("out/myvox.ply","wb"); fprintf(f,"ply\nformat binary_little_endian 1.0\nelement vertex %zu\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n",coords.size()); for(auto&c:coords){float p[3]={(c[0]+0.5f)/32-0.5f,(c[1]+0.5f)/32-0.5f,(c[2]+0.5f)/32-0.5f}; fwrite(p,4,3,f);} fclose(f); }
     printf("      active voxels @res32 = %d\n", (int)coords.size());
@@ -1624,7 +1674,27 @@ int trellis_run(const trellis::TrellisParams& settings) {
         trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         trellis::ProjCond pc;
-        if (pix) pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
+        const bool use_shape_mv = pix_mv_shape && grid_res == 32 && S == 512;
+        if (use_shape_mv) {
+            const bool want_naf = (p.proj_ch == 2048) && cfg.naf;
+            vector<trellis::Pixal3DView> inputs;
+            inputs.reserve(V);
+            for (int v = 0; v < V; ++v)
+                inputs.push_back({vd[v].dino,
+                                  trellis::pixal3d_camera_view(cam, views[v].az_deg, views[v].el_deg),
+                                  want_naf ? &vd[v].guide : nullptr});
+            if (want_naf) {
+                trellis::Model nm = trellis::Model::load(M + FP + "naf.gguf", gpu);
+                ModelGuard nm_guard{nm};
+                pc = trellis::pixal3d_proj_multiview(inputs, S, grid_res, p.proj_ch, &cds, &nm, naf_out);
+            } else {
+                pc = trellis::pixal3d_proj_multiview(inputs, S, grid_res, p.proj_ch, &cds, nullptr, naf_out);
+            }
+            printf("      proj cond (MV %d views): grid %d^3, image %d, %d ch%s\n", V, grid_res, S, p.proj_ch,
+                   p.proj_ch == 2048 ? (want_naf ? ", NAF upsampled" : ", NAF DISABLED") : "");
+        } else if (pix) {
+            pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
+        }
         p.allow_const_neg = V == 1 && !pix && cfg.gsh != 1.0f;
         std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, cds, lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
@@ -1639,7 +1709,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             sn = trellis::sample_flow_mv(fwd, noise((size_t)32*n), make_mv(cs, w, n), sp);   // [32,n]
         } else {
             sn = trellis::sample_flow(fwd, noise((size_t)32*n),
-                     trellis::FlowCond(cnd,  pix ? pc.proj.data()     : nullptr),
+                     trellis::FlowCond(use_shape_mv ? pc.global.data() : cnd, pix ? pc.proj.data() : nullptr),
                      trellis::FlowCond(ncnd, nullptr), sp);   // [32,n]
         }
         run.reset(); m.free();
@@ -1733,9 +1803,10 @@ int trellis_run(const trellis::TrellisParams& settings) {
         dt_shape_hr = now() - t_shr;
         RES = hr_res; cs_dec = &cs1024;
     } else {
-        printf("[4/7] shape SLAT flow (512)\n");
+        printf("[4/7] shape SLAT flow (512%s)\n", pix_mv_shape ? " MV" : "");
         shc = coords;
-        slat_norm = shape_flow(M + FP + "shape_flow_512.gguf", coords, cs512,
+        const std::string s512 = pix_mv_shape ? shape_mv_path : (M + FP + "shape_flow_512.gguf");
+        slat_norm = shape_flow(s512, coords, cs512,
                                /*grid_res=*/32, /*S=*/512, /*naf_out=*/512);
     }
     const int N = (int)shc.size();
@@ -1788,6 +1859,48 @@ int trellis_run(const trellis::TrellisParams& settings) {
         }
     }
     printf("      mesh V=%d F=%d\n", mesh.V(), mesh.F());
+    bool slab_dropped = false;
+    if (pix && cfg.drop_floor_slabs) {
+        std::function<bool(const float*)> vert_ok;
+        int valid_masks = 0;
+        for (const auto& mk : mv_masks) if (!mk.alpha.empty()) ++valid_masks;
+        if (valid_masks >= 2 && valid_masks == V) {
+            std::vector<trellis::CameraParams> vcams;
+            vcams.reserve(V);
+            for (int v = 0; v < V; ++v)
+                vcams.push_back(trellis::pixal3d_camera_view(cam, views[v].az_deg, views[v].el_deg));
+            const int min_support = std::max(1, (3 * V + 3) / 4);
+            vert_ok = [&](const float* p) -> bool {
+                int sup = 0;
+                for (int v = 0; v < V; ++v) {
+                    const auto& mk = mv_masks[v];
+                    float px = 0.0f, py = 0.0f, depth = 0.0f;
+                    trellis::pixal3d_project_point(2.0f * p[0], 2.0f * p[1], 2.0f * p[2],
+                                                   vcams[v], 512, px, py, depth);
+                    const float sc = (float)mk.sz / 512.0f;
+                    const int tol = std::max(1, (int)std::lround(8.0f * sc));
+                    const int cx = (int)std::lround(px * sc);
+                    const int cy = (int)std::lround(py * sc);
+                    bool hit = false;
+                    const int y0 = std::max(0, cy - tol), y1 = std::min(mk.sz - 1, cy + tol);
+                    const int x0 = std::max(0, cx - tol), x1 = std::min(mk.sz - 1, cx + tol);
+                    for (int y = y0; y <= y1 && !hit; ++y) {
+                        const unsigned char* row = &mk.alpha[(size_t)y * mk.sz];
+                        for (int x = x0; x <= x1; ++x)
+                            if (row[x] > 127) { hit = true; break; }
+                    }
+                    if (hit && ++sup >= min_support) return true;
+                }
+                return false;
+            };
+        }
+        const auto st = trellis::drop_floor_slabs(mesh.verts, mesh.faces, vert_ok);
+        slab_dropped = st.components_dropped > 0 || st.unreferenced_verts_dropped > 0;
+        printf("      [drop-floor-slabs] comps=%d dropped=%d faces_dropped=%d unref_verts_dropped=%d%s -> V=%d F=%d\n",
+               st.components_total, st.components_dropped, st.faces_dropped,
+               st.unreferenced_verts_dropped, vert_ok ? " (mask-gated)" : " (geom-only)",
+               mesh.V(), mesh.F());
+    }
     const size_t orig_mesh_V = (size_t)mesh.V();
     MeshPost post;
     // std::launch::async joins on future destruction (including early return / unwind).
@@ -1955,7 +2068,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
         // res-1024 vertices): drop the colors instead of reading out of bounds.
         // (Windows surfaced this as a silent crash at [7/7]; Linux read garbage.)
         const size_t vertices = overlap ? orig_mesh_V : (size_t)mesh.V();
-        if (pbr_res == so.res && colors.size() < vertices * 3)
+        if (pbr_res == so.res && !slab_dropped && colors.size() < vertices * 3)
             colors.resize(vertices * 3, 0.5f);
         dt_tex = now() - st_t;
         if (overlap) {

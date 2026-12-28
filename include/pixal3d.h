@@ -67,11 +67,16 @@ struct ProjCond {
     int n_global = 5;
 };
 
-// Upstream multiview_fusion="average": stream one SS projection at a time.
+// Upstream multiview_fusion="average": stream one view projection at a time in host RAM.
 struct Pixal3DView {
     const std::vector<float>& dino;
     CameraParams camera;
+    const std::vector<float>* img01 = nullptr;   // raw [0,1] RGB guide [3,S,S] when `naf` is used
 };
+ProjCond pixal3d_proj_multiview(const std::vector<Pixal3DView>& views,
+                                int S, int grid_res, int proj_ch,
+                                const std::vector<std::array<int, 3>>* coords,
+                                const Model* naf = nullptr, int naf_out = 0);
 ProjCond pixal3d_ss_multiview(const std::vector<Pixal3DView>& views);
 
 // Build the projection conditioning for one stage.

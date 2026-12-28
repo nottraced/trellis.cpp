@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <vector>
 #include <cstdint>
+#include <functional>
+#include <vector>
 
 namespace trellis {
 
@@ -90,6 +91,24 @@ void decimate_qem(const std::vector<float>& verts, int V, const std::vector<int3
 // shatter our mesh into 50+ pieces) while keeping legitimately large secondary shells
 // (a hollow vase's inner+outer surface). In place; returns the number of components dropped.
 int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces, float frac = 0.02f);
+
+struct FloorSlabDropStats {
+    int components_total = 0;
+    int components_dropped = 0;
+    int faces_dropped = 0;
+    int unreferenced_verts_dropped = 0;
+};
+
+// Remove thin disconnected bottom-plane slab components in Y-up space while preserving the
+// largest component, thick pedestals/bases, and unrelated props. Criteria for non-main
+// components: entirely inside the lowest 10% of referenced mesh height H, thickness_y < 0.012*H,
+// max(span_x, span_z) > 0.05*H, area-weighted mean(|ny|) > 0.90, and — when `vertex_supported`
+// is provided — >60% of the component's unique vertices unsupported. Always compacts unreferenced
+// vertices when `compact_unreferenced` is true.
+FloorSlabDropStats drop_floor_slabs(std::vector<float>& verts,
+                                    std::vector<int32_t>& faces,
+                                    const std::function<bool(const float*)>& vertex_supported = {},
+                                    bool compact_unreferenced = true);
 
 // Fill small boundary loops (holes) with a centroid fan, port of CuMesh fill_holes
 // (clean_up.cu): loops whose perimeter is below max_perimeter get one new vertex at the

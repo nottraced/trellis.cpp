@@ -567,6 +567,182 @@ int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces
     return dropped;
 }
 
+FloorSlabDropStats drop_floor_slabs(std::vector<float>& verts,
+                                    std::vector<int32_t>& faces,
+                                    const std::function<bool(const float*)>& vertex_supported,
+                                    bool compact_unreferenced) {
+    FloorSlabDropStats st;
+    const int V = (int)(verts.size() / 3);
+    const size_t F = faces.size() / 3;
+    if (V == 0 || F == 0) return st;
+
+    std::vector<int> par((size_t)V);
+    for (int i = 0; i < V; ++i) par[(size_t)i] = i;
+    auto find = [&](int x) {
+        while (par[(size_t)x] != x) {
+            par[(size_t)x] = par[(size_t)par[(size_t)x]];
+            x = par[(size_t)x];
+        }
+        return x;
+    };
+    auto uni = [&](int a, int b) {
+        int ra = find(a), rb = find(b);
+        if (ra != rb) par[(size_t)ra] = rb;
+    };
+
+    std::vector<uint8_t> referenced((size_t)V, 0);
+    for (size_t f = 0; f < F; ++f) {
+        const int a = faces[3 * f], b = faces[3 * f + 1], c = faces[3 * f + 2];
+        if (!vertex_index_valid(a, V) || !vertex_index_valid(b, V) || !vertex_index_valid(c, V))
+            continue;
+        referenced[(size_t)a] = referenced[(size_t)b] = referenced[(size_t)c] = 1;
+        uni(a, b);
+        uni(b, c);
+    }
+
+    bool have_ref = false;
+    float mesh_ymin = 0.0f, mesh_ymax = 0.0f;
+    for (int i = 0; i < V; ++i) {
+        if (!referenced[(size_t)i]) continue;
+        const float y = verts[3 * (size_t)i + 1];
+        if (!have_ref) { mesh_ymin = mesh_ymax = y; have_ref = true; }
+        else {
+            if (y < mesh_ymin) mesh_ymin = y;
+            if (y > mesh_ymax) mesh_ymax = y;
+        }
+    }
+    const float H = mesh_ymax - mesh_ymin;
+    if (!have_ref || !(H > 0.0f)) return st;
+
+    struct CompAcc {
+        int faces = 0;
+        float min_x = 0.0f, max_x = 0.0f;
+        float min_y = 0.0f, max_y = 0.0f;
+        float min_z = 0.0f, max_z = 0.0f;
+        bool has_bbox = false;
+        double area = 0.0;
+        double area_abs_ny = 0.0;
+        std::vector<int> verts;
+    };
+    std::vector<int> root_to_comp((size_t)V, -1);
+    std::vector<CompAcc> comps;
+    for (int i = 0; i < V; ++i) {
+        if (!referenced[(size_t)i]) continue;
+        const int r = find(i);
+        int cid = root_to_comp[(size_t)r];
+        if (cid < 0) {
+            cid = (int)comps.size();
+            root_to_comp[(size_t)r] = cid;
+            comps.emplace_back();
+        }
+        CompAcc& ca = comps[(size_t)cid];
+        const float x = verts[3 * (size_t)i];
+        const float y = verts[3 * (size_t)i + 1];
+        const float z = verts[3 * (size_t)i + 2];
+        if (!ca.has_bbox) {
+            ca.min_x = ca.max_x = x;
+            ca.min_y = ca.max_y = y;
+            ca.min_z = ca.max_z = z;
+            ca.has_bbox = true;
+        } else {
+            ca.min_x = std::min(ca.min_x, x); ca.max_x = std::max(ca.max_x, x);
+            ca.min_y = std::min(ca.min_y, y); ca.max_y = std::max(ca.max_y, y);
+            ca.min_z = std::min(ca.min_z, z); ca.max_z = std::max(ca.max_z, z);
+        }
+        ca.verts.push_back(i);
+    }
+
+    for (size_t f = 0; f < F; ++f) {
+        const int a = faces[3 * f], b = faces[3 * f + 1], c = faces[3 * f + 2];
+        if (!vertex_index_valid(a, V) || !vertex_index_valid(b, V) || !vertex_index_valid(c, V))
+            continue;
+        CompAcc& ca = comps[(size_t)root_to_comp[(size_t)find(a)]];
+        ++ca.faces;
+        const double ux = (double)verts[3 * (size_t)b] - verts[3 * (size_t)a];
+        const double uy = (double)verts[3 * (size_t)b + 1] - verts[3 * (size_t)a + 1];
+        const double uz = (double)verts[3 * (size_t)b + 2] - verts[3 * (size_t)a + 2];
+        const double vx = (double)verts[3 * (size_t)c] - verts[3 * (size_t)a];
+        const double vy = (double)verts[3 * (size_t)c + 1] - verts[3 * (size_t)a + 1];
+        const double vz = (double)verts[3 * (size_t)c + 2] - verts[3 * (size_t)a + 2];
+        const double nx = uy * vz - uz * vy;
+        const double ny = uz * vx - ux * vz;
+        const double nz = ux * vy - uy * vx;
+        const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 0.0) {
+            ca.area += len;
+            ca.area_abs_ny += std::fabs(ny);
+        }
+    }
+
+    st.components_total = (int)comps.size();
+    int main_cid = -1;
+    for (size_t i = 0; i < comps.size(); ++i) {
+        if (main_cid < 0 || comps[i].faces > comps[(size_t)main_cid].faces)
+            main_cid = (int)i;
+    }
+
+    std::vector<uint8_t> drop_comp(comps.size(), 0);
+    const double y_ceil = (double)mesh_ymin + 0.10 * (double)H;
+    const double max_thick = 0.012 * (double)H;
+    const double min_span = 0.05 * (double)H;
+    for (size_t i = 0; i < comps.size(); ++i) {
+        if ((int)i == main_cid) continue;
+        const CompAcc& ca = comps[i];
+        if (ca.faces == 0 || !(ca.area > 0.0)) continue;
+        const double thick_y = (double)ca.max_y - (double)ca.min_y;
+        const double span_xz = std::max((double)ca.max_x - (double)ca.min_x,
+                                        (double)ca.max_z - (double)ca.min_z);
+        const double mean_abs_ny = ca.area_abs_ny / ca.area;
+        if ((double)ca.max_y > y_ceil) continue;
+        if (!(thick_y < max_thick)) continue;
+        if (!(span_xz > min_span)) continue;
+        if (!(mean_abs_ny > 0.90)) continue;
+        if (vertex_supported) {
+            size_t unsupported = 0;
+            for (int vid : ca.verts)
+                if (!vertex_supported(&verts[3 * (size_t)vid])) ++unsupported;
+            if ((double)unsupported / (double)ca.verts.size() <= 0.60) continue;
+        }
+        drop_comp[i] = 1;
+        ++st.components_dropped;
+        st.faces_dropped += ca.faces;
+    }
+
+    int unref_before = 0;
+    for (int i = 0; i < V; ++i) if (!referenced[(size_t)i]) ++unref_before;
+
+    if (st.components_dropped == 0 && (!compact_unreferenced || unref_before == 0))
+        return st;
+
+    std::vector<int32_t> kf;
+    kf.reserve(faces.size());
+    for (size_t f = 0; f < F; ++f) {
+        const int a = faces[3 * f], b = faces[3 * f + 1], c = faces[3 * f + 2];
+        if (!vertex_index_valid(a, V) || !vertex_index_valid(b, V) || !vertex_index_valid(c, V))
+            continue;
+        if (drop_comp[(size_t)root_to_comp[(size_t)find(a)]]) continue;
+        kf.push_back(a); kf.push_back(b); kf.push_back(c);
+    }
+
+    if (compact_unreferenced) {
+        std::vector<int> remap((size_t)V, -1);
+        std::vector<float> nv;
+        nv.reserve(verts.size());
+        for (size_t i = 0; i < kf.size(); ++i) {
+            const int v = kf[i];
+            if (remap[(size_t)v] < 0) {
+                remap[(size_t)v] = (int)(nv.size() / 3);
+                nv.insert(nv.end(), &verts[3 * (size_t)v], &verts[3 * (size_t)v] + 3);
+            }
+            kf[i] = remap[(size_t)v];
+        }
+        st.unreferenced_verts_dropped = V - (int)(nv.size() / 3);
+        verts.swap(nv);
+    }
+    faces.swap(kf);
+    return st;
+}
+
 // Fill small boundary loops with a centroid fan (port of CuMesh clean_up.cu fill_holes).
 // A boundary edge is a directed face edge (u,v) with no opposing (v,u); rim cycles are
 // walked in reverse face direction (v->u keeps the new fan's winding consistent with the

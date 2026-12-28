@@ -89,8 +89,12 @@ PIXAL3D_MANIFEST = {
                        f"{PIXAL3D}/ckpts/ss_flow_img_dit_1_3B_64_bf16.json",        "pixal3d-ss-flow"),
     "shape_flow_512": (f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
                        f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.json", "pixal3d-slat-flow"),
+    "shape_flow_512_mv":(f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16_mv.safetensors",
+                       f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16_mv.json", "pixal3d-slat-flow"),
     "shape_flow_1024":(f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
                        f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.json", "pixal3d-slat-flow"),
+    "shape_flow_1024_mv":(f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.safetensors",
+                       f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.json", "pixal3d-slat-flow"),
     "tex_flow_1024":  (f"{PIXAL3D}/ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors",
                        f"{PIXAL3D}/ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.json", "pixal3d-slat-flow"),
     "shape_dec":      (f"{PIXAL3D}/ckpts/shape_dec_next_dc_f16c32_fp16.safetensors",
@@ -276,7 +280,7 @@ def convert(component):
 if __name__ == "__main__":
     # Optional components are converted only when named (their checkpoints are not part of the
     # default download).
-    OPTIONAL = {"shape_enc", "ss_flow_mv"}
+    OPTIONAL = {"shape_enc", "ss_flow_mv", "shape_flow_512_mv", "shape_flow_1024_mv"}
     comps = sys.argv[1:] or [c for c in MANIFEST if c not in OPTIONAL]
     print(f"converting {len(comps)} component(s) -> {OUT}")
     for c in comps:

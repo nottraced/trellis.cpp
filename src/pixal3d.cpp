@@ -284,27 +284,35 @@ ProjCond pixal3d_proj_cond(const std::vector<float>& dino, int S, int grid_res, 
     return out;
 }
 
-ProjCond pixal3d_ss_multiview(const std::vector<Pixal3DView>& views) {
-    if (views.empty()) throw std::invalid_argument("pixal3d: missing SS views");
+ProjCond pixal3d_proj_multiview(const std::vector<Pixal3DView>& views,
+                                int S, int grid_res, int proj_ch,
+                                const std::vector<std::array<int, 3>>* coords,
+                                const Model* naf, int naf_out) {
+    if (views.empty()) throw std::invalid_argument("pixal3d: missing views");
     const auto& main = views.front().camera;
     CameraParams front;
     front.camera_angle_x = main.camera_angle_x;
     front.mesh_scale = main.mesh_scale;
     front.distance = main.distance;
-    auto project = [](const Pixal3DView& v, const CameraParams& cam) {
-        return pixal3d_proj_cond(v.dino, 512, 16, D_DINO, cam, nullptr, nullptr, nullptr, 0);
+    auto project = [&](const Pixal3DView& v, const CameraParams& cam) {
+        return pixal3d_proj_cond(v.dino, S, grid_res, proj_ch, cam, coords, naf, v.img01, naf_out);
     };
     ProjCond sum = project(views.front(), front);
     if (views.size() == 1) return sum;
     for (size_t i = 1; i < views.size(); ++i) {
         const auto pc = project(views[i], pixal3d_relative_camera(main, views[i].camera));
-        // Border-clamped samples contribute equally, even outside the image.
+        // Border-clamped samples contribute equally, even outside the image (no visibility mask).
         for (size_t j = 0; j < sum.proj.size(); ++j) sum.proj[j] += pc.proj[j];
         for (size_t j = 0; j < sum.global.size(); ++j) sum.global[j] += pc.global[j];
     }
     for (float& x : sum.proj) x /= (float)views.size();
     for (float& x : sum.global) x /= (float)views.size();
     return sum;
+}
+
+ProjCond pixal3d_ss_multiview(const std::vector<Pixal3DView>& views) {
+    if (views.empty()) throw std::invalid_argument("pixal3d: missing SS views");
+    return pixal3d_proj_multiview(views, 512, 16, D_DINO, nullptr, nullptr, 0);
 }
 
 } // namespace trellis

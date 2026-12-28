@@ -132,8 +132,9 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         error = "--model pixal3d does not support --refine-mesh";
         return false;
     }
-    if (p.family == ModelFamily::Pixal3D && v.size() > 1 && p.mv_stages != 1 && p.mv_stages != 7) {
-        error = "Pixal3D multi-view requires --mv-stages ss (default all also uses SS only)";
+    if (p.family == ModelFamily::Pixal3D && v.size() > 1 &&
+        p.mv_stages != 1 && p.mv_stages != 2 && p.mv_stages != 3 && p.mv_stages != 7) {
+        error = "Pixal3D multi-view supports --mv-stages ss, shape, ss,shape, or all (default all uses SS only)";
         return false;
     }
     if ((p.family == ModelFamily::Direct3D || p.direct3d || !p.texture_mesh.empty()) &&
@@ -182,10 +183,12 @@ void print_usage(const char* argv0, bool server) {
         "      --yaw-offset DEG    added to every view's azimuth (default 0)\n"
         "      --mv-stages LIST    stages that blend views: ss,shape,tex | all | none (default all;\n"
         "                          the others use the first view only)\n"
-        "                          Pixal3D accepts ss or all. Both average features for SS only,\n"
-        "                          require pixal3d_ss_flow_mv.gguf and use view 0 for shape/tex.\n"
-        "                          Defaults to Sprint3D 512, one shape step, --gsh 1. Blend flags\n"
-        "                          and yaw offset apply only to TRELLIS.\n"
+        "                          Pixal3D accepts ss, shape, ss,shape, or all. ss and default all\n"
+        "                          average features for SS only (pixal3d_ss_flow_mv.gguf, Sprint3D\n"
+        "                          512 1-step shape on view 0). ss,shape / shape enable native\n"
+        "                          Pixal3D Shape MV 512 (pixal3d_shape_flow_512_mv.gguf, official\n"
+        "                          12-step CFG 7.5 defaults). Blend flags and yaw offset apply only\n"
+        "                          to TRELLIS.\n"
         "      --refine-mesh PATH  re-generate an existing mesh (.glb/.gltf/.obj) from the view(s):\n"
         "                          its voxels fix the shape SLAT coordinates; the sparse-structure\n"
         "                          and LR stages are skipped\n"
@@ -301,6 +304,8 @@ void print_usage(const char* argv0, bool server) {
         "      --host H  --port P  trellis-server bind address\n"
         "      --voxply            also dump the voxel point cloud as .ply\n"
         "      --dump-slat         dump the structured latent to disk\n"
+        "      --dump-ss64 PATH    dump raw 64^3 float32 SS logits before 2^3 pooling (+ .json)\n"
+        "      --drop-floor-slabs  drop thin disconnected bottom-plane slab components (Y-up)\n"
         "  -h, --help              show this help\n");
 }
 
@@ -477,6 +482,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--port")                 { const char* v = need(a.c_str()); if (!v) return false; p.port = atoi(v); }
         else if (a == "--voxply")               { p.voxply = true; }
         else if (a == "--dump-slat")            { p.dump_slat = true; }
+        else if (a == "--dump-ss64")            { const char* v = need(a.c_str()); if (!v || !*v) return false; p.dump_ss64 = v; }
+        else if (a == "--drop-floor-slabs")     { p.drop_floor_slabs = true; }
         else if (!a.empty() && a[0] == '-')     { fprintf(stderr, "[trellis] unknown option: %s\n", a.c_str()); return false; }
         else if (positional == 0)               { p.image  = a; positional = 1; }
         else if (positional == 1)               { p.output = a; positional = 2; }
