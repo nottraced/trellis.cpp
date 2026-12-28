@@ -110,7 +110,9 @@ void taubin_smooth(std::vector<float>& verts, const std::vector<int32_t>& faces,
 // reaches the target without the roughening FQMS fallback: drop degenerate/duplicate faces and
 // unify face orientations by BFS over manifold-edge adjacency. The narrow-band DC output is ~11%
 // inconsistently wound + non-manifold, which otherwise stalls meshopt and forces FQMS.
-void clean_mesh(int V, std::vector<int32_t>& faces);
+// With centered XYZ positions, also choose positive signed volume per connected
+// surface (used to orient Direct3D patch normals on coarse dual-grid meshes).
+void clean_mesh(int V, std::vector<int32_t>& faces, const float* centered_xyz = nullptr);
 
 // Fan-fill boundary loops of at most max_loop edges in place; returns the number of holes filled.
 int fill_small_holes(std::vector<int32_t>& faces, int max_loop = 64);

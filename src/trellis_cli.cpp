@@ -150,7 +150,7 @@ static std::vector<unsigned char> neural_cutout(const std::string& img, const st
     return result;
 }
 
-// Shared background-removal helper for single-image pipelines (Direct3D-V3 and --texture-mesh),
+// Shared background-removal helper (Direct3D-V3 and --texture-mesh),
 // mirroring the GPU -> CPU -> threshold fallback of the main multi-view loop.
 static std::vector<unsigned char> make_cutout(const std::string& img, const std::string& M,
                                               int gpu, int birefnet_mode, bool bg_on_cpu, int& cut_sz) {
@@ -772,6 +772,7 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
 
 // Run Direct3D-V3 sparse voxel geometry pipeline (+ optional TRELLIS.2 PBR texturing).
 static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
+                                 const vector<trellis::ViewSpec>& views,
                                  const std::string& requested_backend,
                                  const std::filesystem::path& retopo_driver,
                                  const std::filesystem::path& retopo_run,
@@ -783,18 +784,34 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
     const int target_res = cfg.cascade ? cfg.hr_res : 512;
 
     printf("[d3d 1/4] preprocess reference image(s)\n");
+    const bool multi = views.size() > 1;
+    trellis::D3DMultiView mv;
+    if (multi) {
+        mv.steps = cfg.d3d_mv_steps;
+        if (mv.steps.empty()) mv.steps.push_back(cfg.d3d_steps - 1);
+        mv.shared_uncond = cfg.d3d_mv_shared_uncond;
+        for (const auto& view : views) mv.yaw.push_back((int)view.az_deg);
+        printf("[d3d-mv] views=%zu mv_steps=[", views.size());
+        for (size_t i = 0; i < mv.steps.size(); ++i) printf("%s%d", i ? "," : "", mv.steps[i]);
+        printf("] power=%g uncond=%s\n", cfg.d3d_mv_power, mv.shared_uncond ? "shared" : "per-view");
+    }
     int rgb_sz = 0;
-    auto rgb_cutout = make_cutout(cfg.image, M, gpu, cfg.birefnet, bg_on_cpu, rgb_sz);
+    auto rgb_cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, rgb_sz);
     if (rgb_cutout.empty()) return 1;
 
-    int geom_sz = rgb_sz;
-    std::vector<unsigned char> geom_cutout;
-    if (!cfg.geom_image.empty()) {
-        printf("      using --geom-image %s for Direct3D-V3 geometry\n", cfg.geom_image.c_str());
-        geom_cutout = make_cutout(cfg.geom_image, M, gpu, cfg.birefnet, bg_on_cpu, geom_sz);
-        if (geom_cutout.empty()) return 1;
-    } else {
-        geom_cutout = rgb_cutout;
+    vector<int> geom_sz(views.size());
+    vector<vector<unsigned char>> geom_cutout(views.size());
+    for (size_t v = 0; v < views.size(); ++v) {
+        const auto& image = v == 0 && !cfg.geom_image.empty() ? cfg.geom_image : views[v].image;
+        if (multi) printf("[d3d-mv] view %zu az=%d image=%s\n", v, mv.yaw[v], image.c_str());
+        if (v == 0 && cfg.geom_image.empty()) {
+            geom_sz[v] = rgb_sz;
+            geom_cutout[v] = rgb_cutout;
+        } else {
+            if (v == 0) printf("      using --geom-image %s for Direct3D-V3 geometry\n", image.c_str());
+            geom_cutout[v] = make_cutout(image, M, gpu, cfg.birefnet, bg_on_cpu, geom_sz[v]);
+            if (geom_cutout[v].empty()) return 1;
+        }
     }
 
     // Stage 1: Obtain aligned coarse mesh in Direct3D-V3 Y-up space (+X right, +Y up, +Z front).
@@ -908,28 +925,43 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         if (st > target_res) break;
         const std::string ckpt = M + "/d3dv3_" + std::to_string(st) + ".gguf";
         trellis::Model m = trellis::Model::load(ckpt, gpu);
+        ModelGuard dit_guard{m};
         trellis::D3DParams p = trellis::parse_d3d_config(m);
         p.cast_f32 = F32;
         if (cfg.d3d_steps > 0) p.steps = cfg.d3d_steps;
         if (cfg.d3d_cfg >= 0.0f) p.guidance_scale = cfg.d3d_cfg;
 
-        auto patch_coords = trellis::d3d_mesh_patches(cur_mesh, p.resolution, p.patch_size, cfg.d3d_max_tokens);
+        vector<std::array<float, 3>> normals;
+        mv.coords = trellis::d3d_mesh_patches(cur_mesh, p.resolution, p.patch_size, cfg.d3d_max_tokens,
+                                               multi ? &normals : nullptr);
+        const auto& patch_coords = mv.coords;
+        if (multi) {
+            mv.weights.resize(normals.size());
+            for (size_t j = 0; j < normals.size(); ++j)
+                mv.weights[j] = trellis::d3d_view_weights(normals[j], mv.yaw, cfg.d3d_mv_power);
+        }
         printf("      stage %d^3: depth=%d C_dec=%d patches=%zu (max_tokens=%d) image=%d\n",
                p.resolution, p.depth, p.decoder_hidden_size, patch_coords.size(), cfg.d3d_max_tokens, p.image_size);
         fflush(stdout);
 
-        vector<float> cond;
+        mv.contexts.clear();
         {
-            vector<float> chw = trellis::normalize_cutout_direct3d(geom_cutout, geom_sz, p.image_size);
             trellis::Model dm = trellis::Model::load(M + "/dinov3_vithplus.gguf", gpu);
-            try { cond = trellis::dinov3_vithplus_encode(dm, chw, p.image_size); } catch (...) { dm.free(); throw; }
-            dm.free();
+            ModelGuard dino_guard{dm};
+            for (size_t v = 0; v < views.size(); ++v) {
+                auto chw = trellis::normalize_cutout_direct3d(geom_cutout[v], geom_sz[v], p.image_size);
+                mv.contexts.push_back(trellis::dinov3_vithplus_encode(dm, chw, p.image_size));
+                if (mv.contexts.back().size() != mv.contexts.front().size())
+                    throw std::runtime_error("d3d: inconsistent view context lengths");
+            }
         }
+        const auto& cond = mv.contexts.front();
         const int Lc = (int)(cond.size() / p.context_dim);
         vector<float> uncond(cond.size(), 0.0f);
 
         trellis::D3DRunner runner(m, p, patch_coords, Lc);
-        vector<float> sdf = trellis::d3d_sample_x0(runner, p, cond.data(), uncond.data(), run_seed);
+        vector<float> sdf = trellis::d3d_sample_x0(runner, p, cond.data(), uncond.data(), run_seed,
+                                                   multi ? &mv : nullptr);
         m.free();
 
         cur_mesh = trellis::d3d_sparse_mc(sdf, patch_coords, p.resolution, p.patch_size, p.mc_threshold);
@@ -1201,7 +1233,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             if (!cfg.gsh_explicit) cfg.gsh = 1.0f;
         }
         printf("[mv] Pixal3D SS averages %d views, shape and texture use view 0\n", V);
-    } else if (V > 1) {
+    } else if (V > 1 && !cfg.direct3d && cfg.family != trellis::ModelFamily::Direct3D) {
         printf("[mv] %d views, front-axis %s, tau %.2f, yaw offset %.1f, stages%s%s%s\n", V,
                trellis::front_axis_name(blend.front), blend.temperature, blend.yaw_offset,
                (mv_on(1) && cfg.refine_mesh.empty()) ? " ss" : "", mv_on(2) ? " shape" : "", mv_on(4) ? " tex" : "");
@@ -1266,7 +1298,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
 
     // Direct3D-V3 geometry refiner mode (--model direct3d / --direct3d).
     if (cfg.family == trellis::ModelFamily::Direct3D || cfg.direct3d) {
-        return run_direct3d_pipeline(cfg, requested_backend, retopo_driver, retopo_run, run_seed, t0);
+        return run_direct3d_pipeline(cfg, views, requested_backend, retopo_driver, retopo_run, run_seed, t0);
     }
 
     // --refine-mesh: load and normalise the mesh up front so a bad file fails before any model

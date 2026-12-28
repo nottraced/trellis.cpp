@@ -173,10 +173,64 @@ static std::vector<std::array<int, 3>> voxelize_patches_once(
     return coords;
 }
 
+// Accumulate each intersecting face once per patch, weighted by its area. Use
+// the final fitted mesh, not the occupancy shortcut (which skips covered faces).
+static std::vector<std::array<float, 3>> patch_normals(
+    const std::vector<float>& centered, std::vector<int32_t> faces, float scale,
+    int dim, int size, const std::vector<std::array<int, 3>>& coords) {
+    // A raw dual grid can have mixed winding. Repair a private copy only,
+    // leaving the mesh used for occupancy and the single-view path untouched.
+    clean_mesh((int)centered.size() / 3, faces, centered.data());
+    const int grid = dim / size;
+    auto key = [grid](int x, int y, int z) { return (x * grid + y) * grid + z; };
+    std::vector<int> index((size_t)grid * grid * grid, -1);
+    for (size_t i = 0; i < coords.size(); ++i)
+        index[key(coords[i][0], coords[i][1], coords[i][2])] = (int)i;
+
+    // In voxel units, patch p has sample centers p*size ... (p+1)*size-1.
+    const float mid = 0.5f * (dim - 1);
+    auto vertex = [&](int i) {
+        const float* v = centered.data() + 3 * i;
+        return P3{v[0] * scale * mid, v[1] * scale * mid, v[2] * scale * mid};
+    };
+    auto cell = [&](float x) { return std::clamp((int)std::floor((x + mid + 0.5f) / size), 0, grid - 1); };
+    auto lower = [&](int i) { return i * size - mid - 0.5f; };
+    std::vector<P3> sum(coords.size());
+    for (size_t f = 0; f < faces.size(); f += 3) {
+        const P3 a = vertex(faces[f]), b = vertex(faces[f+1]), c = vertex(faces[f+2]);
+        const P3 n = cross3(sub3(b, a), sub3(c, a));
+        const int xmax = cell(std::max({a.x,b.x,c.x}));
+        const int ymax = cell(std::max({a.y,b.y,c.y}));
+        const int zmax = cell(std::max({a.z,b.z,c.z}));
+        for (int x = cell(std::min({a.x,b.x,c.x})); x <= xmax; ++x)
+            for (int y = cell(std::min({a.y,b.y,c.y})); y <= ymax; ++y)
+                for (int z = cell(std::min({a.z,b.z,c.z})); z <= zmax; ++z) {
+                    const int i = index[key(x,y,z)];
+                    if (i < 0 || !tri_intersects_cube(a,b,c, {lower(x),lower(y),lower(z)}, (float)size)) continue;
+                    sum[i].x += n.x;
+                    sum[i].y += n.y;
+                    sum[i].z += n.z;
+                }
+    }
+    std::vector<std::array<float, 3>> normals(coords.size());
+    for (size_t i = 0; i < coords.size(); ++i) {
+        P3 n = sum[i];
+        float length = std::sqrt(dot3(n,n));
+        if (length <= 1e-10f) {
+            const auto& p = coords[i];
+            n = {p[0] + 0.5f - grid/2.f, p[1] + 0.5f - grid/2.f, p[2] + 0.5f - grid/2.f};
+            length = std::sqrt(dot3(n,n));
+        }
+        if (length != 0) normals[i] = {n.x/length, n.y/length, n.z/length};
+    }
+    return normals;
+}
+
 } // namespace
 
 std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolution,
-                                                 int patch_size, int max_tokens) {
+                                                 int patch_size, int max_tokens,
+                                                 std::vector<std::array<float, 3>>* normals) {
     const int V = coarse.V();
     if (V == 0 || coarse.F() == 0)
         throw std::runtime_error("d3d_mesh_patches: empty coarse mesh");
@@ -201,7 +255,10 @@ std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolut
     auto coords = voxelize_patches_once(centered, coarse.faces, 1.0f, resolution, patch_size);
     if (coords.empty())
         throw std::runtime_error("d3d_mesh_patches: no occupied patches produced");
-    if ((int)coords.size() <= max_tokens) return coords;
+    if ((int)coords.size() <= max_tokens) {
+        if (normals) *normals = patch_normals(centered, coarse.faces, 1.f, resolution, patch_size, coords);
+        return coords;
+    }
 
     const float min_scale = 1.0f / (float)(resolution - 1);
     float lo_s = min_scale, hi_s = 1.0f;
@@ -240,7 +297,29 @@ std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolut
     printf("      [d3d] stage %d^3: fitted scale=%.4f -> %zu patches (<= %d)\n",
            resolution, best_scale, best_coords.size(), max_tokens);
     std::fflush(stdout);
+    if (normals) *normals = patch_normals(centered, coarse.faces, best_scale, resolution, patch_size, best_coords);
     return best_coords;
+}
+
+std::array<float, 4> d3d_view_weights(const std::array<float, 3>& normal,
+                                      const std::vector<int>& yaw, float power) {
+    // CLI camera directions in order of increasing azimuth: +Z, +X, -Z, -X.
+    const std::array<float, 4> dot = {normal[2], normal[0], -normal[2], -normal[0]};
+    std::array<float, 4> w{};
+    float peak = 0;
+    for (size_t i = 0; i < yaw.size(); ++i) {
+        w.at(i) = std::max(0.f, dot.at(yaw[i] / 90));
+        peak = std::max(peak, w[i]);
+    }
+    if (!peak) return {1, 0, 0, 0};
+    // Rescale before pow to avoid underflow for grazing angles or high powers.
+    float sum = 0;
+    for (float& v : w) {
+        v = std::pow(v / peak, power);
+        sum += v;
+    }
+    for (float& v : w) v /= sum;
+    return w;
 }
 
 Mesh d3d_sparse_mc(const std::vector<float>& sdf,

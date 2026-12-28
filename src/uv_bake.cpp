@@ -373,7 +373,7 @@ private:
 
 }  // namespace
 
-void clean_mesh(int V, std::vector<int32_t>& faces) {
+void clean_mesh(int V, std::vector<int32_t>& faces, const float* centered_xyz) {
     // 1. drop faces with out-of-range vertex ids, and degenerate faces
     //    (a repeated vertex -> zero area, blocks collapse)
     {
@@ -410,14 +410,26 @@ void clean_mesh(int V, std::vector<int32_t>& faces) {
     // 3. BFS flood; flip faces to a consistent winding across manifold (exactly-2-face) edges.
     // Non-manifold / boundary edges are not crossed, so orientation stays locally consistent.
     std::vector<char> vis(F, 0), flip(F, 0);
-    std::vector<int> st;
+    std::vector<int> st, component;
     for (int seed = 0; seed < F; ++seed) {
         if (vis[seed]) continue;
+        double volume6 = 0;
+        component.clear();
         vis[seed] = 1; st.push_back(seed);
         while (!st.empty()) {
             int f = st.back(); st.pop_back();
             int v[3] = { faces[3*f], faces[3*f+1], faces[3*f+2] };
             if (flip[f]) std::swap(v[1], v[2]);
+            if (centered_xyz) {
+                component.push_back(f);
+                const float* a = centered_xyz + 3*v[0];
+                const float* b = centered_xyz + 3*v[1];
+                const float* c = centered_xyz + 3*v[2];
+                for (int i = 0; i < 3; ++i) {
+                    const int j = (i+1)%3, k = (i+2)%3;
+                    volume6 += double(a[i]) * (double(b[j])*c[k] - double(b[k])*c[j]);
+                }
+            }
             for (int j = 0; j < 3; ++j) {
                 int a = v[j], b = v[(j+1)%3];
                 // every edge of every face was inserted above, so this only looks up
@@ -432,6 +444,7 @@ void clean_mesh(int V, std::vector<int32_t>& faces) {
                 vis[g] = 1; st.push_back(g);
             }
         }
+        if (volume6 < 0) for (int f : component) flip[f] ^= 1;
     }
     int nf = 0;
     for (int f = 0; f < F; ++f) if (flip[f]) { std::swap(faces[3*f+1], faces[3*f+2]); ++nf; }

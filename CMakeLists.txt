@@ -488,6 +488,10 @@ add_executable(trellis-test-dinov3-hplus src/test_dinov3_hplus.cpp)
 target_link_libraries(trellis-test-dinov3-hplus PRIVATE trellis_core)
 set_target_properties(trellis-test-dinov3-hplus PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
+add_executable(trellis-test-d3dv3-mv src/test_d3dv3_mv.cpp src/trellis_args.cpp)
+target_link_libraries(trellis-test-d3dv3-mv PRIVATE trellis_core)
+set_target_properties(trellis-test-d3dv3-mv PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
 add_executable(trellis-test-d3dv3-attn src/test_d3dv3_attn.cpp)
 target_link_libraries(trellis-test-d3dv3-attn PRIVATE trellis_core)
 set_target_properties(trellis-test-d3dv3-attn PROPERTIES BUILD_RPATH "${GGML_RPATH}")

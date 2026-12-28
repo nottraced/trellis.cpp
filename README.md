@@ -295,6 +295,33 @@ Pre-built F16 GGUFs live at [`ilintar/direct3d-v3-gguf`](https://huggingface.co/
 (drop `dinov3_vithplus.gguf` and `d3dv3_{512,1024,1536}.gguf` into the same `--models` directory,
 or convert them with `python tools/convert_direct3d.py`).
 
+#### Experimental selective multi-view geometry (Direct3D-V3 1.1, CLI)
+
+Supply the front image first, then up to three distinct horizontal views at elevation 0.
+The cameras are at 0° (+Z), 90° (+X, right on the front image), 180° (−Z) and
+270° (−X, left on the front image). The mesh is Y-up. Stage 1 and texturing use
+the front image. `--geom-image` overrides only the front geometry reference.
+
+```bash
+trellis-cli --model direct3d -m models --res 512 --no-texture --coarse-mesh coarse.glb \
+  front.png out.glb --view right.png:90 --view back.png:180 --view left.png:270 \
+  --d3d-steps 15 --d3d-cfg 4 --d3d-mv-steps last
+```
+
+With multiple views, `--d3d-mv-steps` defaults to `last`. Use `mid` for the step
+nearest t = 2/3 or a list of unique zero-based indices such as `8,10,12` per
+cascade stage. With four views and the standard CFG interval (0.1, 0.9), 15 steps
+with `last` use 30 forwards (E1), 15 with `mid` use 33 (E2), and 12 with `mid`
+use 27 (E3). Other steps run only the front view.
+
+Each selected step rotates the same noisy SDF to each camera, restores the guided
+x0 predictions to the front frame and blends them before sampling noise once.
+Weights use the positive cosine between the camera direction and the area-weighted
+patch normal, raised to `--d3d-mv-power` (default 8, matching ComfyUI Core).
+Lower powers soften transitions. Empty patches use the direction from the bounding
+box center. If all scores vanish, the front prediction wins. CFG normally runs
+per view. `--d3d-mv-shared-uncond` approximates it with one front negative pass.
+
 ### trellis-server
 
 `trellis-server` keeps the process resident (no Vulkan re-init per request) and exposes:

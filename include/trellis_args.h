@@ -161,6 +161,10 @@ struct TrellisParams {
     float d3d_cfg        = 7.0f;     // Direct3D-V3 CFG scale (default 7.0)
     int   d3d_max_tokens = 20000;    // Direct3D-V3 max active 8^3 patches per stage (default 20000)
 
+    std::vector<int> d3d_mv_steps;  // sorted zero-based indices, empty selects last for multiple views
+    float d3d_mv_power = 8.0f;
+    bool d3d_mv_shared_uncond = false;
+
     bool help = false;          // --help requested
 
     // 512 -> light single-res path; 1024/1536 -> cascade with that HR target.
@@ -182,6 +186,7 @@ bool parse_camera_arg(const std::string& name, const char* value, TrellisParams&
 
 // Multi-view stage list ("ss,shape,tex", "all", "none") -> TrellisParams::mv_stages bits.
 bool parse_mv_stages(const std::string& value, unsigned& out, std::string& error);
+bool parse_d3d_mv_steps(const std::string& spec, int steps, std::vector<int>& out);
 // The ordered view list of a run: `image` (when set) is view 0 at az 0 / el 0, then `views`.
 // Shared by trellis-cli and trellis-server. Fails on no view, more than kMaxViews, a bad
 // --blend-temp / --front-axis, or a view list the selected family cannot use.

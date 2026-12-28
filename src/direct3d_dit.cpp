@@ -1,4 +1,5 @@
 #include "direct3d_dit.h"
+#include "direct3d_sampler.h"
 #include "direct3d_attn.h"
 #include "trellis_args.h"
 #include "trellis_model.h"
@@ -7,14 +8,12 @@
 #include "ggml-alloc.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -609,11 +608,10 @@ struct D3DRunner::Persistent {
             return other;
         }
 
-        int s = -1;
-        if (!slots[0].cond) s = 0;
-        else if (!slots[1].cond) s = 1;
-        else s = other;
-
+        // A new camera replaces the positive context in place. Reserve the
+        // second slot for the all-zero CFG context even outside the CFG interval.
+        const bool is_zero = zero_context(cond_ptr, n_floats);
+        const int s = is_zero ? 1 : 0;
         CondSlot& cs = slots[s];
         if (!cs.cond) {
             if (!has_vram_for(backend, bytes, kVramReserveDefault)) return -1;
@@ -627,7 +625,7 @@ struct D3DRunner::Persistent {
         }
         ggml_backend_tensor_set(cs.cond, cond_ptr, 0, bytes);
         cs.host_snapshot.assign(cond_ptr, cond_ptr + n_floats);
-        cs.is_zero_cond = zero_context(cond_ptr, n_floats);
+        cs.is_zero_cond = is_zero;
         std::fill(cs.kv_ready.begin(), cs.kv_ready.end(), (uint8_t)0);
         last_slot = s;
         return s;
@@ -806,6 +804,60 @@ D3DWindowPartition d3d_window_partition(const std::vector<std::array<int, 3>>& c
 D3DRunner::D3DRunner(const Model& m, const D3DParams& p,
                      const std::vector<std::array<int, 3>>& coords, int n_cond)
     : m_(m), p_(p), N_((int)coords.size()), Lc_(n_cond) {
+    set_coords(coords);
+    const int half = p_.hidden_size / p_.num_heads / 2;
+    if (!m_.sched && N_ > 0 && p_.depth > 0) {
+        auto per = std::make_unique<Persistent>();
+        const auto buft = ggml_backend_get_default_buffer_type(m_.backend);
+        per->alloc = ggml_gallocr_new(buft);
+        per->aux_alloc = ggml_gallocr_new(buft);
+
+        const int D = p_.hidden_size;
+        const int P3_in = p_.patch_size * p_.patch_size * p_.patch_size * p_.in_channels;
+        const size_t base_bytes =
+            (2u * (size_t)N_ * (size_t)half + 2u * (size_t)D * (size_t)N_ + (size_t)D + (size_t)P3_in * (size_t)N_) * sizeof(float)
+            + 4u * (size_t)N_ * sizeof(int32_t);
+
+        if (per->alloc && per->aux_alloc &&
+            has_vram_for(m_.backend, base_bytes, kVramReserveDefault) &&
+            per->base.init(10)) {
+            per->rcos  = ggml_new_tensor_4d(per->base.ctx, GGML_TYPE_F32, 1, half, 1, N_);
+            per->rsin  = ggml_new_tensor_4d(per->base.ctx, GGML_TYPE_F32, 1, half, 1, N_);
+            per->fwd0  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
+            per->bwd0  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
+            per->fwd1  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
+            per->bwd1  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
+            per->t_emb = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_F32, D);
+            per->h[0]  = ggml_new_tensor_2d(per->base.ctx, GGML_TYPE_F32, D, N_);
+            per->h[1]  = ggml_new_tensor_2d(per->base.ctx, GGML_TYPE_F32, D, N_);
+            per->x_in  = ggml_new_tensor_2d(per->base.ctx, GGML_TYPE_F32, P3_in, N_);
+            if (per->base.allocate(m_.backend)) {
+                const int dhalf = p_.depth / 2;
+                per->n_skips = std::max(0, p_.depth - dhalf - 1);
+                per->min_skip_layer = std::max(0, dhalf - per->n_skips);
+                if (per->n_skips > 0) {
+                    const size_t skip_bytes = (size_t)per->n_skips * (size_t)D * (size_t)N_ * sizeof(ggml_fp16_t);
+                    if (has_vram_for(m_.backend, skip_bytes, 1024ull * 1024 * 1024) &&
+                        per->skips_store.init((size_t)per->n_skips)) {
+                        per->skips_gpu.resize((size_t)per->n_skips, nullptr);
+                        for (int i = 0; i < per->n_skips; ++i) {
+                            per->skips_gpu[(size_t)i] = ggml_new_tensor_2d(per->skips_store.ctx, GGML_TYPE_F16, D, N_);
+                        }
+                        if (!per->skips_store.allocate(m_.backend)) {
+                            per->skips_store.reset();
+                            per->skips_gpu.clear();
+                        }
+                    }
+                }
+                persistent_ = std::move(per);
+                upload_coords();
+            }
+        }
+    }
+}
+
+void D3DRunner::set_coords(const std::vector<std::array<int, 3>>& coords) {
+    if (coords.size() != (size_t)N_) throw std::invalid_argument("d3d: patch count changed");
     win0_ = d3d_window_partition(coords, p_.window_size, 0);
     win1_ = d3d_window_partition(coords, p_.window_size, p_.shift_window);
 
@@ -843,60 +895,18 @@ D3DRunner::D3DRunner(const Model& m, const D3DParams& p,
         }
     }
 
-    if (!m_.sched && N_ > 0 && p_.depth > 0) {
-        auto per = std::make_unique<Persistent>();
-        const auto buft = ggml_backend_get_default_buffer_type(m_.backend);
-        per->alloc = ggml_gallocr_new(buft);
-        per->aux_alloc = ggml_gallocr_new(buft);
+    if (persistent_) upload_coords();
+}
 
-        const int D = p_.hidden_size;
-        const int P3_in = p_.patch_size * p_.patch_size * p_.patch_size * p_.in_channels;
-        const size_t base_bytes =
-            (2u * (size_t)N_ * (size_t)half + 2u * (size_t)D * (size_t)N_ + (size_t)D + (size_t)P3_in * (size_t)N_) * sizeof(float)
-            + 4u * (size_t)N_ * sizeof(int32_t);
-
-        if (per->alloc && per->aux_alloc &&
-            has_vram_for(m_.backend, base_bytes, kVramReserveDefault) &&
-            per->base.init(10)) {
-            per->rcos  = ggml_new_tensor_4d(per->base.ctx, GGML_TYPE_F32, 1, half, 1, N_);
-            per->rsin  = ggml_new_tensor_4d(per->base.ctx, GGML_TYPE_F32, 1, half, 1, N_);
-            per->fwd0  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
-            per->bwd0  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
-            per->fwd1  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
-            per->bwd1  = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_I32, N_);
-            per->t_emb = ggml_new_tensor_1d(per->base.ctx, GGML_TYPE_F32, D);
-            per->h[0]  = ggml_new_tensor_2d(per->base.ctx, GGML_TYPE_F32, D, N_);
-            per->h[1]  = ggml_new_tensor_2d(per->base.ctx, GGML_TYPE_F32, D, N_);
-            per->x_in  = ggml_new_tensor_2d(per->base.ctx, GGML_TYPE_F32, P3_in, N_);
-            if (per->base.allocate(m_.backend)) {
-                ggml_backend_tensor_set(per->rcos, rcos_.data(), 0, rcos_.size() * sizeof(float));
-                ggml_backend_tensor_set(per->rsin, rsin_.data(), 0, rsin_.size() * sizeof(float));
-                ggml_backend_tensor_set(per->fwd0, win0_.fwd.data(), 0, win0_.fwd.size() * sizeof(int32_t));
-                ggml_backend_tensor_set(per->bwd0, win0_.bwd.data(), 0, win0_.bwd.size() * sizeof(int32_t));
-                ggml_backend_tensor_set(per->fwd1, win1_.fwd.data(), 0, win1_.fwd.size() * sizeof(int32_t));
-                ggml_backend_tensor_set(per->bwd1, win1_.bwd.data(), 0, win1_.bwd.size() * sizeof(int32_t));
-
-                const int dhalf = p_.depth / 2;
-                per->n_skips = std::max(0, p_.depth - dhalf - 1);
-                per->min_skip_layer = std::max(0, dhalf - per->n_skips);
-                if (per->n_skips > 0) {
-                    const size_t skip_bytes = (size_t)per->n_skips * (size_t)D * (size_t)N_ * sizeof(ggml_fp16_t);
-                    if (has_vram_for(m_.backend, skip_bytes, 1024ull * 1024 * 1024) &&
-                        per->skips_store.init((size_t)per->n_skips)) {
-                        per->skips_gpu.resize((size_t)per->n_skips, nullptr);
-                        for (int i = 0; i < per->n_skips; ++i) {
-                            per->skips_gpu[(size_t)i] = ggml_new_tensor_2d(per->skips_store.ctx, GGML_TYPE_F16, D, N_);
-                        }
-                        if (!per->skips_store.allocate(m_.backend)) {
-                            per->skips_store.reset();
-                            per->skips_gpu.clear();
-                        }
-                    }
-                }
-                persistent_ = std::move(per);
-            }
-        }
-    }
+void D3DRunner::upload_coords() {
+    // Pad masks remain valid: the cache is keyed solely by attention lengths.
+    auto& per = persistent_;
+    ggml_backend_tensor_set(per->rcos, rcos_.data(), 0, rcos_.size() * sizeof(float));
+    ggml_backend_tensor_set(per->rsin, rsin_.data(), 0, rsin_.size() * sizeof(float));
+    ggml_backend_tensor_set(per->fwd0, win0_.fwd.data(), 0, win0_.fwd.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(per->bwd0, win0_.bwd.data(), 0, win0_.bwd.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(per->fwd1, win1_.fwd.data(), 0, win1_.fwd.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(per->bwd1, win1_.bwd.data(), 0, win1_.bwd.size() * sizeof(int32_t));
 }
 
 D3DRunner::~D3DRunner() = default;
@@ -1592,55 +1602,8 @@ std::vector<float> D3DRunner::forward(const std::vector<float>& x_in, float t, c
 
 std::vector<float> d3d_sample_x0(D3DRunner& runner, const D3DParams& p,
                                  const float* cond, const float* uncond,
-                                 uint32_t seed) {
-    const int P3 = p.patch_size * p.patch_size * p.patch_size * p.in_channels;
-    const size_t total = (size_t)runner.N() * P3;
-    std::mt19937 rng(seed);
-    std::normal_distribution<float> randn(0.0f, 1.0f);
-
-    std::vector<float> latents(total);
-    for (float& v : latents) v = randn(rng);
-
-    const auto t0 = std::chrono::steady_clock::now();
-    int n_fwd = 0;
-    for (int i = 0; i < p.steps; ++i) {
-        const float t      = (float)i / (float)p.steps;
-        const float t_next = (float)(i + 1) / (float)p.steps;
-        const bool use_cfg = uncond && p.guidance_scale > 1.0f &&
-                             (t < p.cfg_high) && (p.cfg_low == 0.0f || t > p.cfg_low);
-
-        std::vector<float> x_cond = runner.forward(latents, t, cond);
-        ++n_fwd;
-        std::vector<float> out;
-        if (use_cfg) {
-            std::vector<float> x_uncond = runner.forward(latents, t, uncond);
-            ++n_fwd;
-            out.resize(total);
-            for (size_t k = 0; k < total; ++k) {
-                float v = x_uncond[k] + p.guidance_scale * (x_cond[k] - x_uncond[k]);
-                out[k] = std::clamp(v, p.clamp_min, p.clamp_max);
-            }
-        } else {
-            out = std::move(x_cond);
-            for (float& v : out) v = std::clamp(v, p.clamp_min, p.clamp_max);
-        }
-
-        if (i + 1 < p.steps) {
-            for (size_t k = 0; k < total; ++k) {
-                latents[k] = out[k] * t_next + (1.0f - t_next) * randn(rng);
-            }
-        } else {
-            latents = std::move(out);
-        }
-        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("      [d3d %d] step %2d/%d  t=%.3f%s  %.1fs\n",
-               p.resolution, i + 1, p.steps, t, use_cfg ? " (CFG)" : "", el);
-        fflush(stdout);
-    }
-    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("      [d3d %d] %d steps, %d forwards, %.1fs\n", p.resolution, p.steps, n_fwd, el);
-    fflush(stdout);
-    return latents;
+                                 uint32_t seed, const D3DMultiView* mv) {
+    return d3d_detail::sample_x0(runner, p, cond, uncond, seed, mv);
 }
 
 } // namespace trellis

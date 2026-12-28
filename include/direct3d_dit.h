@@ -62,6 +62,8 @@ public:
     ~D3DRunner();
 
     std::vector<float> forward(const std::vector<float>& x_in, float t, const float* cond);
+    // Change the camera frame without reallocating the runner or reordering rows.
+    void set_coords(const std::vector<std::array<int, 3>>& coords);
     int N() const { return N_; }
 
 private:
@@ -73,6 +75,7 @@ private:
     struct Persistent;
     std::unique_ptr<Persistent> persistent_;
 
+    void upload_coords();
     std::vector<float> run_t_embed(float t_scaled, bool use_persistent);
     std::vector<float> run_x_embed(const std::vector<float>& x_in, bool use_persistent);
     std::vector<float> run_block(int layer, const std::vector<float>& s_in,
@@ -83,10 +86,19 @@ private:
     std::vector<float> run_decoder_gpu(const std::vector<float>& x_raw, int cur_h);
 };
 
+struct D3DMultiView {
+    std::vector<int> steps;  // sorted zero-based step indices
+    bool shared_uncond = false;
+    std::vector<int> yaw;    // degrees, front first
+    std::vector<std::vector<float>> contexts; // DINO host buffers including front
+    std::vector<std::array<int, 3>> coords;   // canonical patch order
+    std::vector<std::array<float, 4>> weights; // [patch][view]
+};
+
 // Direct3D-V3 x0-prediction diffusion sampler (matching direct3d/schedulers/x0_prediction_sampler.py).
 // Returns predicted sparse SDF [patch_size^3 * N].
 std::vector<float> d3d_sample_x0(D3DRunner& runner, const D3DParams& p,
                                  const float* cond, const float* uncond,
-                                 uint32_t seed);
+                                 uint32_t seed, const D3DMultiView* mv = nullptr);
 
 } // namespace trellis

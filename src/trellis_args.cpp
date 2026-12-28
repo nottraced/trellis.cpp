@@ -1,5 +1,6 @@
 #include "trellis_args.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <climits>
@@ -113,6 +114,28 @@ bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& erro
     return true;
 }
 
+bool parse_d3d_mv_steps(const std::string& spec, int steps, std::vector<int>& out) {
+    if (steps <= 0) return false;
+    if (spec == "last") { out = {steps - 1}; return true; }
+    if (spec == "mid") { out = {std::min(steps - 1, (int)std::round(2.0 * steps / 3))}; return true; }
+    std::vector<int> indices;
+    const char* pos = spec.data();
+    const char* end = pos + spec.size();
+    for (;;) {
+        int i;
+        auto r = std::from_chars(pos, end, i);
+        if (r.ec != std::errc{} || *pos == '-' || i >= steps) return false;
+        indices.push_back(i);
+        if (r.ptr == end) break;
+        if (*r.ptr != ',') return false;
+        pos = r.ptr + 1;
+    }
+    std::sort(indices.begin(), indices.end());
+    if (std::adjacent_find(indices.begin(), indices.end()) != indices.end()) return false;
+    out = std::move(indices);
+    return true;
+}
+
 bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::string& error) {
     std::vector<ViewSpec> v;
     if (!p.image.empty()) v.push_back(ViewSpec{ p.image, 0.0f, 0.0f });
@@ -122,8 +145,10 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
                                       : "--refine-mesh needs at least one view image (--image or --view)";
         return false;
     }
-    if ((int)v.size() > kMaxViews) {
-        error = "at most " + std::to_string(kMaxViews) + " views are supported (got " + std::to_string(v.size()) + ")";
+    const bool direct3d = p.family == ModelFamily::Direct3D || p.direct3d;
+    const int limit = direct3d ? 4 : kMaxViews;
+    if ((int)v.size() > limit) {
+        error = "at most " + std::to_string(limit) + " views are supported (got " + std::to_string(v.size()) + ")";
         return false;
     }
     BlendParams bp;
@@ -136,10 +161,36 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         error = "Pixal3D multi-view requires --mv-stages ss (default all also uses SS only)";
         return false;
     }
-    if ((p.family == ModelFamily::Direct3D || p.direct3d || !p.texture_mesh.empty()) &&
-        (v.size() > 1 || !p.refine_mesh.empty())) {
-        error = "--model direct3d and --texture-mesh use single-image conditioning and cannot be combined with --view or --refine-mesh";
+    if (!p.texture_mesh.empty() && (v.size() > 1 || !p.refine_mesh.empty())) {
+        error = "--texture-mesh requires a single image and cannot be combined with --refine-mesh";
         return false;
+    }
+    if (direct3d) {
+        if (!p.refine_mesh.empty()) {
+            error = "--model direct3d uses --coarse-mesh instead of --refine-mesh";
+            return false;
+        }
+        if (v.front().az_deg != 0) {
+            error = "Direct3D requires the front image (0 degrees) first";
+            return false;
+        }
+        if (v.size() > 1 && (p.yaw_offset != 0 || p.front_axis != "-y")) {
+            error = "Direct3D uses fixed camera axes and does not support --yaw-offset or --front-axis";
+            return false;
+        }
+        bool seen[4] = {};
+        for (const auto& view : v) {
+            const float az = view.az_deg;
+            if (view.el_deg != 0 || (az != 0 && az != 90 && az != 180 && az != 270)) {
+                error = "Direct3D --view requires azimuth 0, 90, 180 or 270 and elevation 0";
+                return false;
+            }
+            if (seen[(int)az / 90]) {
+                error = "Direct3D --view azimuths must be unique";
+                return false;
+            }
+            seen[(int)az / 90] = true;
+        }
     }
     out = std::move(v);
     return true;
@@ -209,6 +260,11 @@ void print_usage(const char* argv0, bool server) {
         "                          (default: same as --image)\n"
         "      --d3d-steps N       Direct3D-V3 flow-matching steps               (default 10)\n"
         "      --d3d-cfg F         Direct3D-V3 CFG scale                         (default 7.0)\n"
+        "      --d3d-mv-steps SPEC  experimental Direct3D geometry with 2-4 views (0 first, then\n"
+        "                          unique 90/180/270, EL=0). last (default), mid (nearest t=2/3),\n"
+        "                          or zero-based steps per stage, e.g. 8,10,12\n"
+        "      --d3d-mv-power P    positive exponent for normal/camera cosine weights (default 8)\n"
+        "      --d3d-mv-shared-uncond  reuse front CFG negative (default per view)\n"
         "      --d3d-max-tokens N  Direct3D-V3 max active 8^3 patches per stage  (default 20000)\n"
         "      --fov DEG           pixal3d: horizontal field of view of the input image, which\n"
         "                          fixes the projection camera (default 49.13, Pixal3D's own).\n"
@@ -306,6 +362,8 @@ void print_usage(const char* argv0, bool server) {
 
 bool parse_args(int argc, char** argv, TrellisParams& p) {
     int positional = 0;
+    const char* mv_steps = nullptr;
+    bool mv_power_set = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -375,6 +433,19 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--geom-image")           { const char* v = need(a.c_str()); if (!v) return false; p.geom_image = v; }
         else if (a == "--d3d-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_steps) || p.d3d_steps <= 0) return false; }
         else if (a == "--d3d-cfg")              { const char* v = need(a.c_str()); if (!v) return false; p.d3d_cfg = (float)atof(v); }
+        else if (a == "--d3d-mv-steps")         { mv_steps = need(a.c_str()); if (!mv_steps) return false; }
+        else if (a == "--d3d-mv-shared-uncond") { p.d3d_mv_shared_uncond = true; }
+        else if (a == "--d3d-mv-power") {
+            const char* v = need(a.c_str()); if (!v) return false;
+            char* end = nullptr;
+            errno = 0;
+            p.d3d_mv_power = std::strtof(v, &end);
+            if (end == v || *end || errno == ERANGE || !std::isfinite(p.d3d_mv_power) || p.d3d_mv_power <= 0) {
+                fprintf(stderr, "[trellis] --d3d-mv-power must be finite and positive\n");
+                return false;
+            }
+            mv_power_set = true;
+        }
         else if (a == "--d3d-max-tokens")       { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_max_tokens) || p.d3d_max_tokens <= 0) return false; }
         else if (a == "--fov" || a == "--mesh-scale" || a == "--extend-pixel") {
             const char* v = need(a.c_str()); if (!v) return false;
@@ -481,6 +552,16 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (positional == 0)               { p.image  = a; positional = 1; }
         else if (positional == 1)               { p.output = a; positional = 2; }
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
+    }
+    if (mv_steps && !parse_d3d_mv_steps(mv_steps, p.d3d_steps, p.d3d_mv_steps)) {
+        fprintf(stderr, "[trellis] --d3d-mv-steps expects last, mid or unique indices in [0,%d] separated by commas\n",
+                p.d3d_steps - 1);
+        return false;
+    }
+    if ((mv_steps || mv_power_set || p.d3d_mv_shared_uncond) &&
+        (!p.direct3d || p.views.size() + (p.image.empty() ? 0 : 1) < 2)) {
+        fprintf(stderr, "[trellis] --d3d-mv-* requires --model direct3d and 2-4 views\n");
+        return false;
     }
     if (p.retopo && ((p.retopo_grid!=512 && p.retopo_grid!=1024 && p.retopo_grid!=1536) ||
                      p.retopo_first_faces<0 || p.retopo_final_faces<=0 ||
