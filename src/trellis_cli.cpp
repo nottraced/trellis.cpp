@@ -84,11 +84,8 @@ static int stride_env(const char* key, int fallback) {
     return fallback;
 }
 
-static void configure_sampler(trellis::SamplerParams& sp, const char* stage) {
+static void configure_sampler(trellis::SamplerParams& sp, const char*) {
     sp.legacy_schedule = env_on("TRELLIS_LEGACY_SCHEDULE");
-    if (!std::strcmp(stage, "TEX")) {
-        if (const char* skip = std::getenv("TRELLIS_TEX_SKIP")) sp.skip_schedule = skip;
-    }
     if (const char* mode = std::getenv("TRELLIS_FLOW_EXTRAP"); mode && !std::strcmp(mode, "hold"))
         sp.extrap_mode = trellis::ExtrapMode::Hold;
     sp.mv_stride = stride_env("TRELLIS_MV_STRIDE", env_on("TRELLIS_MV_ALT") ? 2 : 1);

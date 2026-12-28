@@ -5,7 +5,6 @@ flows and decoders, and DINOv3. The commands below assume an RGBA PNG, 4-step
 Turbo shape and a GPU build. Use a fresh output stem for every variant.
 
 ```bat
-set TRELLIS_TEX_SKIP=
 set "BASE=--models models --require-gpu --res 1024 --tex-res 1024 --atlas 4096 --faces 900000 --ss-steps 12 --shape-steps 4 --gsh 1 --tex-steps 12 --fa-f32"
 trellis-cli input.png a.glb %BASE% --seed 2411423787 --band 1 --reference-crop --dense-uv --save-shape a.shape
 trellis-cli input.png b.glb %BASE% --band 1 --reference-crop --dense-uv --load-shape a.shape --tex-seed 42
