@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,14 +70,17 @@ private:
     int N_ = 0, Lc_ = 0;
     D3DWindowPartition win0_, win1_;
     std::vector<float> rcos_, rsin_;   // [N * (head_dim/2)]
+    struct Persistent;
+    std::unique_ptr<Persistent> persistent_;
 
-    std::vector<float> run_t_embed(float t_scaled);
-    std::vector<float> run_x_embed(const std::vector<float>& x_in);
+    std::vector<float> run_t_embed(float t_scaled, bool use_persistent);
+    std::vector<float> run_x_embed(const std::vector<float>& x_in, bool use_persistent);
     std::vector<float> run_block(int layer, const std::vector<float>& s_in,
                                  const std::vector<float>* skip_in,
                                  const std::vector<float>& t_emb, const float* cond);
     std::vector<float> run_windowed_attn_only(const std::string& pre, const std::vector<float>& compact);
     std::vector<float> run_decoder(const std::vector<float>& x_raw, const std::vector<float>& s);
+    std::vector<float> run_decoder_gpu(const std::vector<float>& x_raw, int cur_h);
 };
 
 // Direct3D-V3 x0-prediction diffusion sampler (matching direct3d/schedulers/x0_prediction_sampler.py).
