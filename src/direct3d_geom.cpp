@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -70,55 +71,96 @@ static std::vector<std::array<int, 3>> voxelize_patches_once(
     const int F = (int)faces.size() / 3;
 
     // Directly mark dilated patch occupancy from intersecting voxels (avoids 3.6 GB dense 1536^3 grid).
-    for (int f = 0; f < F; ++f) {
-        const int i0 = faces[3 * f + 0], i1 = faces[3 * f + 1], i2 = faces[3 * f + 2];
-        const P3 v0 = { centered_verts[3 * i0 + 0] * mult, centered_verts[3 * i0 + 1] * mult, centered_verts[3 * i0 + 2] * mult };
-        const P3 v1 = { centered_verts[3 * i1 + 0] * mult, centered_verts[3 * i1 + 1] * mult, centered_verts[3 * i1 + 2] * mult };
-        const P3 v2 = { centered_verts[3 * i2 + 0] * mult, centered_verts[3 * i2 + 1] * mult, centered_verts[3 * i2 + 2] * mult };
+    auto mark_range = [&](int f0, int f1, std::vector<uint8_t>& occ) {
+        for (int f = f0; f < f1; ++f) {
+            const int i0 = faces[3 * f + 0], i1 = faces[3 * f + 1], i2 = faces[3 * f + 2];
+            const P3 v0 = { centered_verts[3 * i0 + 0] * mult, centered_verts[3 * i0 + 1] * mult, centered_verts[3 * i0 + 2] * mult };
+            const P3 v1 = { centered_verts[3 * i1 + 0] * mult, centered_verts[3 * i1 + 1] * mult, centered_verts[3 * i1 + 2] * mult };
+            const P3 v2 = { centered_verts[3 * i2 + 0] * mult, centered_verts[3 * i2 + 1] * mult, centered_verts[3 * i2 + 2] * mult };
 
-        float minX = std::min({ v0.x, v1.x, v2.x }), maxX = std::max({ v0.x, v1.x, v2.x });
-        float minY = std::min({ v0.y, v1.y, v2.y }), maxY = std::max({ v0.y, v1.y, v2.y });
-        float minZ = std::min({ v0.z, v1.z, v2.z }), maxZ = std::max({ v0.z, v1.z, v2.z });
+            float minX = std::min({ v0.x, v1.x, v2.x }), maxX = std::max({ v0.x, v1.x, v2.x });
+            float minY = std::min({ v0.y, v1.y, v2.y }), maxY = std::max({ v0.y, v1.y, v2.y });
+            float minZ = std::min({ v0.z, v1.z, v2.z }), maxZ = std::max({ v0.z, v1.z, v2.z });
 
-        // Cube for voxel i spans [i/(dim-1)-0.5, (i+1)/(dim-1)-0.5]. Padding by 1 voxel on each side
-        // covers every voxel that could possibly pass SAT intersection.
-        int iMin = std::max(0, (int)std::floor((minX + 0.5f) * (dim - 1)) - 1);
-        int jMin = std::max(0, (int)std::floor((minY + 0.5f) * (dim - 1)) - 1);
-        int kMin = std::max(0, (int)std::floor((minZ + 0.5f) * (dim - 1)) - 1);
-        int iMax = std::min(dim - 1, (int)std::floor((maxX + 0.5f) * (dim - 1)) + 1);
-        int jMax = std::min(dim - 1, (int)std::floor((maxY + 0.5f) * (dim - 1)) + 1);
-        int kMax = std::min(dim - 1, (int)std::floor((maxZ + 0.5f) * (dim - 1)) + 1);
+            // Cube for voxel i spans [i/(dim-1)-0.5, (i+1)/(dim-1)-0.5]. Padding by 1 voxel on each side
+            // covers every voxel that could possibly pass SAT intersection.
+            int iMin = std::max(0, (int)std::floor((minX + 0.5f) * (dim - 1)) - 1);
+            int jMin = std::max(0, (int)std::floor((minY + 0.5f) * (dim - 1)) - 1);
+            int kMin = std::max(0, (int)std::floor((minZ + 0.5f) * (dim - 1)) - 1);
+            int iMax = std::min(dim - 1, (int)std::floor((maxX + 0.5f) * (dim - 1)) + 1);
+            int jMax = std::min(dim - 1, (int)std::floor((maxY + 0.5f) * (dim - 1)) + 1);
+            int kMax = std::min(dim - 1, (int)std::floor((maxZ + 0.5f) * (dim - 1)) + 1);
+            // Every possible write falls in the padded patch box, including +1 dilation.
+            const int hiX = std::min(dim - 1, iMax + 1) / patch_size;
+            const int hiY = std::min(dim - 1, jMax + 1) / patch_size;
+            const int hiZ = std::min(dim - 1, kMax + 1) / patch_size;
+            bool covered = true;
+            for (int x = iMin / patch_size; x <= hiX && covered; ++x)
+                for (int y = jMin / patch_size; y <= hiY && covered; ++y)
+                    for (int z = kMin / patch_size; z <= hiZ; ++z)
+                        if (!occ[((size_t)x * grid + y) * grid + z]) {
+                            covered = false;
+                            break;
+                        }
+            if (covered) continue;
 
-        for (int ix = iMin; ix <= iMax; ++ix) {
-            const float qx = (float)ix * inv_dm1 - 0.5f;
-            const int px0 = ix / patch_size;
-            const int px1 = std::min(dim - 1, ix + 1) / patch_size;
-            for (int iy = jMin; iy <= jMax; ++iy) {
-                const float qy = (float)iy * inv_dm1 - 0.5f;
-                const int py0 = iy / patch_size;
-                const int py1 = std::min(dim - 1, iy + 1) / patch_size;
-                for (int iz = kMin; iz <= kMax; ++iz) {
-                    const float qz = (float)iz * inv_dm1 - 0.5f;
-                    if (!tri_intersects_cube(v0, v1, v2, { qx, qy, qz }, inv_dm1)) continue;
-                    const int pz0 = iz / patch_size;
-                    const int pz1 = std::min(dim - 1, iz + 1) / patch_size;
-                    // Dilate by +1 along each axis in voxel space and mark covering patches.
-                    occupied[((size_t)px0 * grid + py0) * grid + pz0] = 1;
-                    if (pz1 != pz0) occupied[((size_t)px0 * grid + py0) * grid + pz1] = 1;
-                    if (py1 != py0) {
-                        occupied[((size_t)px0 * grid + py1) * grid + pz0] = 1;
-                        if (pz1 != pz0) occupied[((size_t)px0 * grid + py1) * grid + pz1] = 1;
-                    }
-                    if (px1 != px0) {
-                        occupied[((size_t)px1 * grid + py0) * grid + pz0] = 1;
-                        if (pz1 != pz0) occupied[((size_t)px1 * grid + py0) * grid + pz1] = 1;
+            for (int ix = iMin; ix <= iMax; ++ix) {
+                const float qx = (float)ix * inv_dm1 - 0.5f;
+                const int px0 = ix / patch_size;
+                const int px1 = std::min(dim - 1, ix + 1) / patch_size;
+                for (int iy = jMin; iy <= jMax; ++iy) {
+                    const float qy = (float)iy * inv_dm1 - 0.5f;
+                    const int py0 = iy / patch_size;
+                    const int py1 = std::min(dim - 1, iy + 1) / patch_size;
+                    for (int iz = kMin; iz <= kMax; ++iz) {
+                        const float qz = (float)iz * inv_dm1 - 0.5f;
+                        if (!tri_intersects_cube(v0, v1, v2, { qx, qy, qz }, inv_dm1)) continue;
+                        const int pz0 = iz / patch_size;
+                        const int pz1 = std::min(dim - 1, iz + 1) / patch_size;
+                        // Dilate by +1 along each axis in voxel space and mark covering patches.
+                        occ[((size_t)px0 * grid + py0) * grid + pz0] = 1;
+                        if (pz1 != pz0) occ[((size_t)px0 * grid + py0) * grid + pz1] = 1;
                         if (py1 != py0) {
-                            occupied[((size_t)px1 * grid + py1) * grid + pz0] = 1;
-                            if (pz1 != pz0) occupied[((size_t)px1 * grid + py1) * grid + pz1] = 1;
+                            occ[((size_t)px0 * grid + py1) * grid + pz0] = 1;
+                            if (pz1 != pz0) occ[((size_t)px0 * grid + py1) * grid + pz1] = 1;
+                        }
+                        if (px1 != px0) {
+                            occ[((size_t)px1 * grid + py0) * grid + pz0] = 1;
+                            if (pz1 != pz0) occ[((size_t)px1 * grid + py0) * grid + pz1] = 1;
+                            if (py1 != py0) {
+                                occ[((size_t)px1 * grid + py1) * grid + pz0] = 1;
+                                if (pz1 != pz0) occ[((size_t)px1 * grid + py1) * grid + pz1] = 1;
+                            }
                         }
                     }
                 }
             }
+        }
+    };
+
+    const int hw = (int)std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    const int nt = (F >= 4096 && g3 <= 8 * 1024 * 1024) ? std::min(hw, F / 1024) : 1;
+    if (nt <= 1) {
+        mark_range(0, F, occupied);
+    } else {
+        std::vector<std::vector<uint8_t>> locals((size_t)(nt - 1), std::vector<uint8_t>(g3, 0));
+        std::vector<std::thread> workers;
+        workers.reserve((size_t)(nt - 1));
+        struct JoinGuard {
+            std::vector<std::thread>& w;
+            ~JoinGuard() { for (auto& th : w) if (th.joinable()) th.join(); }
+        } guard{ workers };
+        const int chunk = (F + nt - 1) / nt;
+        for (int t = 1; t < nt; ++t) {
+            const int f0 = t * chunk;
+            const int f1 = std::min(F, f0 + chunk);
+            if (f0 >= f1) break;
+            workers.emplace_back([&, t, f0, f1]() { mark_range(f0, f1, locals[(size_t)(t - 1)]); });
+        }
+        mark_range(0, std::min(F, chunk), occupied);
+        for (auto& th : workers) th.join();
+        for (const auto& loc : locals) {
+            for (size_t i = 0; i < g3; ++i) occupied[i] |= loc[i];
         }
     }
 
