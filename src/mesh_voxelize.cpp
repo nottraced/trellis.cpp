@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace trellis {
@@ -391,66 +392,89 @@ DualGrid mesh_to_flexible_dual_grid(const float* verts, int64_t V, const int32_t
     }
     // ---- solve: unconstrained, then 6 faces, 12 edges, 8 corners of the voxel box ----
     dg.dual.resize(N * 3);
-    for (size_t i = 0; i < N; ++i) {
-        const auto& cd = acc.coords[i];
-        Q4 Q = acc.qefs[i];
-        const float mn[3] = { cd[0] * vs, cd[1] * vs, cd[2] * vs };
-        const float mx[3] = { (cd[0] + 1) * vs, (cd[1] + 1) * vs, (cd[2] + 1) * vs };
-        if (regularization_weight > 0.0f) {
-            const float p[3] = { acc.means[i][0] / acc.cnt[i], acc.means[i][1] / acc.cnt[i], acc.means[i][2] / acc.cnt[i] };
-            Q4 R{};
-            for (int a = 0; a < 3; ++a) { R.m[a * 4 + a] = 1; R.m[a * 4 + 3] = -p[a]; R.m[12 + a] = -p[a]; }
-            R.m[15] = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
-            q_add(Q, R, regularization_weight * acc.cnt[i]);
-        }
-        auto q = [&](int r, int c) { return Q.m[r * 4 + c]; };
-        float A3[3][3], b3[3], v[3];
-        for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) A3[r][c] = q(r, c); b3[r] = -q(r, 3); }
-        colpiv_qr_solve<3>(A3, b3, v);
-        auto inside = [&](const float* p) {
-            return p[0] >= mn[0] && p[0] <= mx[0] && p[1] >= mn[1] && p[1] <= mx[1] && p[2] >= mn[2] && p[2] <= mx[2];
-        };
-        if (!inside(v)) {
-            float best = std::numeric_limits<float>::infinity();
-            auto consider = [&](const float p4[4]) {
-                const float err = quad_form(Q, p4);
-                if (err < best) { best = err; v[0] = p4[0]; v[1] = p4[1]; v[2] = p4[2]; }
+    auto solve_range = [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            const auto& cd = acc.coords[i];
+            Q4 Q = acc.qefs[i];
+            const float mn[3] = { cd[0] * vs, cd[1] * vs, cd[2] * vs };
+            const float mx[3] = { (cd[0] + 1) * vs, (cd[1] + 1) * vs, (cd[2] + 1) * vs };
+            if (regularization_weight > 0.0f) {
+                const float p[3] = { acc.means[i][0] / acc.cnt[i], acc.means[i][1] / acc.cnt[i], acc.means[i][2] / acc.cnt[i] };
+                Q4 R{};
+                for (int a = 0; a < 3; ++a) { R.m[a * 4 + a] = 1; R.m[a * 4 + 3] = -p[a]; R.m[12 + a] = -p[a]; }
+                R.m[15] = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                q_add(Q, R, regularization_weight * acc.cnt[i]);
+            }
+            auto q = [&](int r, int c) { return Q.m[r * 4 + c]; };
+            float A3[3][3], b3[3], v[3];
+            for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) A3[r][c] = q(r, c); b3[r] = -q(r, 3); }
+            colpiv_qr_solve<3>(A3, b3, v);
+            auto inside = [&](const float* p) {
+                return p[0] >= mn[0] && p[0] <= mx[0] && p[1] >= mn[1] && p[1] <= mx[1] && p[2] >= mn[2] && p[2] <= mx[2];
             };
-            for (int fa = 0; fa < 3; ++fa) {            // one fixed axis
-                const int a1 = (fa + 1) % 3, a2 = (fa + 2) % 3;
-                const float A2[2][2] = { { q(a1, a1), q(a1, a2) }, { q(a2, a1), q(a2, a2) } };
-                const float B[2][2] = { { q(a1, fa), q(a1, 3) }, { q(a2, fa), q(a2, 3) } };
-                for (float fixed : { mn[fa], mx[fa] }) {
-                    const float bb[2] = { -(B[0][0] * fixed + B[0][1]), -(B[1][0] * fixed + B[1][1]) };
-                    float xs[2];
-                    colpiv_qr_solve<2>(A2, bb, xs);
-                    if (xs[0] >= mn[a1] && xs[0] <= mx[a1] && xs[1] >= mn[a2] && xs[1] <= mx[a2]) {
-                        float p4[4]; p4[fa] = fixed; p4[a1] = xs[0]; p4[a2] = xs[1]; p4[3] = 1.0f;
-                        consider(p4);
+            if (!inside(v)) {
+                float best = std::numeric_limits<float>::infinity();
+                auto consider = [&](const float p4[4]) {
+                    const float err = quad_form(Q, p4);
+                    if (err < best) { best = err; v[0] = p4[0]; v[1] = p4[1]; v[2] = p4[2]; }
+                };
+                for (int fa = 0; fa < 3; ++fa) {            // one fixed axis
+                    const int a1 = (fa + 1) % 3, a2 = (fa + 2) % 3;
+                    const float A2[2][2] = { { q(a1, a1), q(a1, a2) }, { q(a2, a1), q(a2, a2) } };
+                    const float B[2][2] = { { q(a1, fa), q(a1, 3) }, { q(a2, fa), q(a2, 3) } };
+                    for (float fixed : { mn[fa], mx[fa] }) {
+                        const float bb[2] = { -(B[0][0] * fixed + B[0][1]), -(B[1][0] * fixed + B[1][1]) };
+                        float xs[2];
+                        colpiv_qr_solve<2>(A2, bb, xs);
+                        if (xs[0] >= mn[a1] && xs[0] <= mx[a1] && xs[1] >= mn[a2] && xs[1] <= mx[a2]) {
+                            float p4[4]; p4[fa] = fixed; p4[a1] = xs[0]; p4[a2] = xs[1]; p4[3] = 1.0f;
+                            consider(p4);
+                        }
                     }
                 }
-            }
-            for (int fr = 0; fr < 3; ++fr) {            // one free axis
-                const int a1 = (fr + 1) % 3, a2 = (fr + 2) % 3;
-                const float a = q(fr, fr);
-                const float b[3] = { q(fr, a1), q(fr, a2), q(fr, 3) };
-                const float c1s[2] = { mn[a1], mx[a1] }, c2s[2] = { mn[a2], mx[a2] };
-                for (int u = 0; u < 2; ++u) for (int w = 0; w < 2; ++w) {
-                    const float qq[3] = { c1s[u], c2s[w], 1.0f };
-                    const float x = -(b[0] * qq[0] + b[1] * qq[1] + b[2] * qq[2]) / a;
-                    if (x >= mn[fr] && x <= mx[fr]) {
-                        float p4[4]; p4[fr] = x; p4[a1] = c1s[u]; p4[a2] = c2s[w]; p4[3] = 1.0f;
-                        consider(p4);
+                for (int fr = 0; fr < 3; ++fr) {            // one free axis
+                    const int a1 = (fr + 1) % 3, a2 = (fr + 2) % 3;
+                    const float a = q(fr, fr);
+                    const float b[3] = { q(fr, a1), q(fr, a2), q(fr, 3) };
+                    const float c1s[2] = { mn[a1], mx[a1] }, c2s[2] = { mn[a2], mx[a2] };
+                    for (int u = 0; u < 2; ++u) for (int w = 0; w < 2; ++w) {
+                        const float qq[3] = { c1s[u], c2s[w], 1.0f };
+                        const float x = -(b[0] * qq[0] + b[1] * qq[1] + b[2] * qq[2]) / a;
+                        if (x >= mn[fr] && x <= mx[fr]) {
+                            float p4[4]; p4[fr] = x; p4[a1] = c1s[u]; p4[a2] = c2s[w]; p4[3] = 1.0f;
+                            consider(p4);
+                        }
                     }
                 }
+                for (int xc = 0; xc < 2; ++xc) for (int yc = 0; yc < 2; ++yc) for (int zc = 0; zc < 2; ++zc) {
+                    const float p4[4] = { xc ? mn[0] : mx[0], yc ? mn[1] : mx[1], zc ? mn[2] : mx[2], 1.0f };
+                    consider(p4);
+                }
             }
-            for (int xc = 0; xc < 2; ++xc) for (int yc = 0; yc < 2; ++yc) for (int zc = 0; zc < 2; ++zc) {
-                const float p4[4] = { xc ? mn[0] : mx[0], yc ? mn[1] : mx[1], zc ? mn[2] : mx[2], 1.0f };
-                consider(p4);
-            }
+            // the pipeline's feats: dual_vertices * resolution - voxel_indices
+            for (int a = 0; a < 3; ++a) dg.dual[i * 3 + a] = v[a] * (float)grid - (float)cd[a];
         }
-        // the pipeline's feats: dual_vertices * resolution - voxel_indices
-        for (int a = 0; a < 3; ++a) dg.dual[i * 3 + a] = v[a] * (float)grid - (float)cd[a];
+    };
+    const unsigned hw = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    const unsigned nt = (N < 4096) ? 1u : hw;
+    if (nt <= 1u) {
+        solve_range(0, N);
+    } else {
+        const size_t chunk = (N + nt - 1) / nt;
+        std::vector<std::thread> workers;
+        workers.reserve(nt - 1);
+        struct JoinGuard {
+            std::vector<std::thread>& w;
+            ~JoinGuard() { for (auto& th : w) if (th.joinable()) th.join(); }
+        } guard{ workers };
+        for (unsigned t = 1; t < nt; ++t) {
+            const size_t i0 = (size_t)t * chunk;
+            const size_t i1 = std::min(N, i0 + chunk);
+            if (i0 >= i1) break;
+            workers.emplace_back([&, i0, i1]() { solve_range(i0, i1); });
+        }
+        solve_range(0, std::min(N, chunk));
+        for (auto& th : workers) th.join();
     }
     dg.coords = std::move(acc.coords);
     return dg;
