@@ -1122,8 +1122,80 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                 fadj.push_back({a, b, std::sqrt(dx*dx + dy*dy + dz*dz)});
             }
         }
+        // Precompute each big face's three edge lengths once (preserves exact per-edge sum order).
+        std::vector<float> fedge((size_t)NB * 3);
+        for (int i = 0; i < NB; ++i) {
+            const int f = big_faces[i];
+            for (int j = 0; j < 3; ++j) {
+                const int v0 = faces[3*f+j], v1 = faces[3*f+(j+1)%3];
+                const float dx = verts[3*v0]-verts[3*v1], dy = verts[3*v0+1]-verts[3*v1+1], dz = verts[3*v0+2]-verts[3*v1+2];
+                fedge[(size_t)i * 3 + j] = std::sqrt(dx*dx + dy*dy + dz*dz);
+            }
+        }
+        // Reusable flat open-addressing map for chart-pair shared boundary length (zero node allocs/round).
+        struct FlatU64F32Map {
+            static constexpr uint64_t kEmpty = UINT64_MAX;
+            struct Entry { uint64_t key = kEmpty; float val = 0.f; };
+            std::vector<Entry> table;
+            std::vector<size_t> used;
+            size_t count = 0;
+            static inline size_t hash64(uint64_t x) {
+                x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+                x ^= x >> 27; x *= 0x94d049bb133111ebull;
+                x ^= x >> 31; return (size_t)x;
+            }
+            void reserve(size_t expected) {
+                size_t need = 16;
+                const size_t min_cap = expected + expected / 2 + expected / 3 + 16;
+                while (need < min_cap) need <<= 1;
+                if (need > table.size()) rehash(need);
+            }
+            void clear() {
+                if (count == 0) return;
+                if (used.size() * 4 < table.size()) {
+                    for (size_t i : used) table[i] = Entry{};
+                } else {
+                    std::fill(table.begin(), table.end(), Entry{});
+                }
+                used.clear();
+                count = 0;
+            }
+            void rehash(size_t new_cap) {
+                std::vector<Entry> nt(new_cap);
+                used.clear();
+                used.reserve(new_cap / 2);
+                const size_t mask = new_cap - 1;
+                for (const Entry& e : table) {
+                    if (e.key == kEmpty) continue;
+                    size_t i = hash64(e.key) & mask;
+                    while (nt[i].key != kEmpty) i = (i + 1) & mask;
+                    nt[i] = e;
+                    used.push_back(i);
+                }
+                table.swap(nt);
+            }
+            inline void add(uint64_t key, float delta) {
+                if (table.empty() || (count + 1) * 10 >= table.size() * 6)
+                    rehash(table.empty() ? 16 : table.size() * 2);
+                const size_t mask = table.size() - 1;
+                size_t i = hash64(key) & mask;
+                while (true) {
+                    Entry& e = table[i];
+                    if (e.key == key) { e.val += delta; return; }
+                    if (e.key == kEmpty) { e.key = key; e.val = delta; used.push_back(i); ++count; return; }
+                    i = (i + 1) & mask;
+                }
+            }
+        };
         const float kAreaW = 0.1f, kPerimW = 1e-4f, kMaxCost = 1.5707963f;
+        struct Pair { int c0, c1; float len, cost; };
         std::vector<int> remap((size_t)NB);
+        std::vector<float> axis, half, carea, cperim, shared_in;
+        std::vector<Pair> pairs;
+        std::vector<int> cmin, cmap;
+        FlatU64F32Map pair_len;
+        pair_len.reserve(fadj.size());
+        pairs.reserve(fadj.size());
         for (int round = 0; round < 256; ++round) {
             // compress chart ids
             std::fill(remap.begin(), remap.end(), -1);
@@ -1132,7 +1204,10 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
             for (int i = 0; i < NB; ++i) chart[i] = remap[chart[i]];
             if (C <= 1) break;
             // per-chart cone / area / perimeter
-            std::vector<float> axis((size_t)C * 3, 0.f), half((size_t)C, 0.f), carea((size_t)C, 0.f), cperim((size_t)C, 0.f);
+            axis.assign((size_t)C * 3, 0.f);
+            half.assign((size_t)C, 0.f);
+            carea.assign((size_t)C, 0.f);
+            cperim.assign((size_t)C, 0.f);
             for (int i = 0; i < NB; ++i) {
                 const int c = chart[i];
                 for (int k = 0; k < 3; ++k) axis[3*c+k] += fn[3*i+k];
@@ -1149,31 +1224,29 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                 half[c] = std::max(half[c], std::acos(std::min(1.f, std::max(-1.f, d))));
             }
             // chart-pair adjacency (shared boundary length) + perimeters
-            std::unordered_map<uint64_t, float> pair_len;
-            pair_len.reserve(fadj.size());
-            std::vector<float> shared_in((size_t)C, 0.f);
+            pair_len.clear();
+            shared_in.assign((size_t)C, 0.f);
             for (const auto& ad : fadj) {
                 const int c0 = chart[ad.a], c1 = chart[ad.b];
                 if (c0 == c1) { shared_in[c0] += 2.f * ad.len; continue; }
                 const uint64_t k = ((uint64_t)(uint32_t)std::min(c0,c1) << 32) | (uint32_t)std::max(c0,c1);
-                pair_len[k] += ad.len;
+                pair_len.add(k, ad.len);
             }
             // perimeter = total face-edge length − interior (same-chart manifold) edge length
             for (int i = 0; i < NB; ++i) {
-                const int f = big_faces[i], c = chart[i];
-                for (int j = 0; j < 3; ++j) {
-                    const int v0 = faces[3*f+j], v1 = faces[3*f+(j+1)%3];
-                    const float dx = verts[3*v0]-verts[3*v1], dy = verts[3*v0+1]-verts[3*v1+1], dz = verts[3*v0+2]-verts[3*v1+2];
-                    cperim[c] += std::sqrt(dx*dx + dy*dy + dz*dz);
-                }
+                const int c = chart[i];
+                const float* fe = fedge.data() + (size_t)i * 3;
+                cperim[c] += fe[0];
+                cperim[c] += fe[1];
+                cperim[c] += fe[2];
             }
             for (int c = 0; c < C; ++c) cperim[c] -= shared_in[c];
             // pair costs; per-chart argmin
-            struct Pair { int c0, c1; float len, cost; };
-            std::vector<Pair> pairs;
-            pairs.reserve(pair_len.size());
-            for (const auto& kv : pair_len)
-                pairs.push_back({(int)(kv.first >> 32), (int)(kv.first & 0xFFFFFFFFu), kv.second, 0.f});
+            pairs.clear();
+            for (size_t idx : pair_len.used) {
+                const auto& kv = pair_len.table[idx];
+                pairs.push_back({(int)(kv.key >> 32), (int)(kv.key & 0xFFFFFFFFu), kv.val, 0.f});
+            }
             std::sort(pairs.begin(), pairs.end(), [](const Pair& x, const Pair& y) {
                 return x.c0 != y.c0 ? x.c0 < y.c0 : x.c1 < y.c1;
             });
@@ -1186,14 +1259,14 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                 const float np = cperim[p.c0] + cperim[p.c1] - 2.f * p.len;
                 p.cost = (hi - lo) * 0.5f + kAreaW * na + kPerimW * (np * np / na);
             }
-            std::vector<int> cmin((size_t)C, -1);
+            cmin.assign((size_t)C, -1);
             for (size_t e = 0; e < pairs.size(); ++e)
                 for (int s = 0; s < 2; ++s) {
                     const int c = s ? pairs[e].c1 : pairs[e].c0;
                     if (cmin[c] < 0 || pairs[e].cost < pairs[cmin[c]].cost) cmin[c] = (int)e;
                 }
             // collapse pairs that are the argmin of both endpoints
-            std::vector<int> cmap((size_t)C);
+            cmap.resize((size_t)C);
             for (int c = 0; c < C; ++c) cmap[c] = c;
             bool any = false;
             for (size_t e = 0; e < pairs.size(); ++e) {
