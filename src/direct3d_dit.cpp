@@ -25,7 +25,7 @@ namespace trellis {
 
 using T = ggml_tensor;
 
-namespace {
+namespace d3d_detail {
 
 static constexpr float kD3DVScale = 1.0f / 256.0f;
 static constexpr size_t kVramReserveDefault = 512ull * 1024 * 1024;
@@ -423,6 +423,30 @@ static T* d3d_cross_attn(ggml_context* c, const Model& m, const std::string& pre
     return lin(c, m, pre + ".out_proj", o, p.cast_f32);
 }
 
+bool can_skip_cross(const Model& m, const std::string& block, bool is_zero_cond) {
+    // cond is projected directly. K has only multiplicative RMSNorm, V has
+    // no normalization. Keep the full graph for checkpoints with K or V bias.
+    return is_zero_cond && !m.has(block + ".attn2.to_k.bias") && !m.has(block + ".attn2.to_v.bias");
+}
+
+T* cross_residual(ggml_context* c, const Model& m, const std::string& block,
+                  T* h, T* cond, int64_t Lc, const D3DParams& p,
+                  T* cached_k, T* cached_v, PadMaskCache* masks) {
+    const std::string pre = block + ".attn2";
+    if (!cond) {
+        // Only can_skip_cross may omit cond. Attention(Q, 0, 0) = 0 for
+        // every query, leaving just the broadcast output projection bias.
+        T* bias = m.try_get(pre + ".out_proj.bias");
+        return bias ? ggml_add(c, h, bias) : h;
+    }
+    T* q = layernorm(c, h, 1e-6f, m.get(block + ".norm2.weight"), m.get(block + ".norm2.bias"));
+    return ggml_add(c, h, d3d_cross_attn(c, m, pre, q, cond, Lc, p, cached_k, cached_v, masks));
+}
+
+bool zero_context(const float* cond, size_t count) {
+    return std::all_of(cond, cond + count, [](float x) { return x == 0.0f; });
+}
+
 static ggml_context* make_ctx(size_t max_nodes = 16384) {
     size_t meta = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false) + (1 << 20);
     return ggml_init({ meta, nullptr, true });
@@ -515,13 +539,16 @@ struct DecModCache {
     }
 };
 
-} // namespace
+} // namespace d3d_detail
+
+using namespace d3d_detail;
 
 struct D3DRunner::Persistent {
     struct CondSlot {
         D3DStorage cond_store;
         T* cond = nullptr;
         std::vector<float> host_snapshot;
+        bool is_zero_cond = false;
         D3DStorage kv_store;
         std::vector<T*> kv_k;
         std::vector<T*> kv_v;
@@ -600,6 +627,7 @@ struct D3DRunner::Persistent {
         }
         ggml_backend_tensor_set(cs.cond, cond_ptr, 0, bytes);
         cs.host_snapshot.assign(cond_ptr, cond_ptr + n_floats);
+        cs.is_zero_cond = zero_context(cond_ptr, n_floats);
         std::fill(cs.kv_ready.begin(), cs.kv_ready.end(), (uint8_t)0);
         last_slot = s;
         return s;
@@ -929,7 +957,7 @@ std::vector<float> D3DRunner::run_x_embed(const std::vector<float>& x_in, bool u
 
 std::vector<float> D3DRunner::run_block(int layer, const std::vector<float>& s_in,
                                         const std::vector<float>* skip_in,
-                                        const std::vector<float>& t_emb, const float* cond) {
+                                        const std::vector<float>& t_emb, const float* cond, bool is_zero_cond) {
     const std::string b = "blocks." + std::to_string(layer);
     const int D = p_.hidden_size;
     const int hd = D / p_.num_heads;
@@ -940,7 +968,7 @@ std::vector<float> D3DRunner::run_block(int layer, const std::vector<float>& s_i
     ggml_context* c = make_ctx(max_nodes);
     T* gh    = ggml_new_tensor_2d(c, GGML_TYPE_F32, D, N_);               ggml_set_input(gh);
     T* gt    = ggml_new_tensor_1d(c, GGML_TYPE_F32, D);                   ggml_set_input(gt);
-    T* gcond = ggml_new_tensor_2d(c, GGML_TYPE_F32, p_.context_dim, Lc_); ggml_set_input(gcond);
+    T* gcond = nullptr;
     T* gcos  = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, half, 1, N_);      ggml_set_input(gcos);
     T* gsin  = ggml_new_tensor_4d(c, GGML_TYPE_F32, 1, half, 1, N_);      ggml_set_input(gsin);
     T* gfwd0 = ggml_new_tensor_1d(c, GGML_TYPE_I32, N_);                  ggml_set_input(gfwd0);
@@ -949,12 +977,17 @@ std::vector<float> D3DRunner::run_block(int layer, const std::vector<float>& s_i
     T* gbwd1 = ggml_new_tensor_1d(c, GGML_TYPE_I32, N_);                  ggml_set_input(gbwd1);
 
     std::vector<std::pair<T*, const void*>> ins = {
-        { gh, s_in.data() }, { gt, t_emb.data() }, { gcond, cond },
+        { gh, s_in.data() }, { gt, t_emb.data() },
         { gcos, rcos_.data() }, { gsin, rsin_.data() },
         { gfwd0, win0_.fwd.data() }, { gbwd0, win0_.bwd.data() },
         { gfwd1, win1_.fwd.data() }, { gbwd1, win1_.bwd.data() },
     };
 
+    if (!can_skip_cross(m_, b, is_zero_cond)) {
+        gcond = ggml_new_tensor_2d(c, GGML_TYPE_F32, p_.context_dim, Lc_);
+        ggml_set_input(gcond);
+        ins.push_back({ gcond, cond });
+    }
     T* h = gh;
     if (skip_in) {
         T* gsk = ggml_new_tensor_2d(c, GGML_TYPE_F32, D, N_); ggml_set_input(gsk);
@@ -976,9 +1009,7 @@ std::vector<float> D3DRunner::run_block(int layer, const std::vector<float>& s_i
     hh = d3d_self_attn(c, m_, b + ".attn1", hh, gcos, gsin, gfwd0, gbwd0, win0_, gfwd1, gbwd1, win1_, p_, nullptr, roots);
     h = ggml_add(c, h, ggml_mul(c, hh, gate_msa));
 
-    hh = layernorm(c, h, 1e-6f, m_.get(b + ".norm2.weight"), m_.get(b + ".norm2.bias"));
-    hh = d3d_cross_attn(c, m_, b + ".attn2", hh, gcond, Lc_, p_, nullptr, nullptr, nullptr);
-    h = ggml_add(c, h, hh);
+    h = cross_residual(c, m_, b, h, gcond, Lc_, p_, nullptr, nullptr, nullptr);
 
     hh = layernorm(c, h, 1e-6f, m_.get(b + ".norm3.weight"), m_.get(b + ".norm3.bias"));
     hh = modulate(c, hh, scale_mlp, shift_mlp);
@@ -1460,7 +1491,10 @@ std::vector<float> D3DRunner::forward(const std::vector<float>& x_in, float t, c
                     skip_dst_gpu = per.skips_gpu[(size_t)skip_sp];
                 }
 
-                auto kv = per.ensure_cross_kv(m_, p_, Lc_, slot, layer);
+                const auto& cs = per.slots[slot];
+                const bool skip_cross = can_skip_cross(m_, b, cs.is_zero_cond);
+                std::pair<T*, T*> kv{};
+                if (!skip_cross) kv = per.ensure_cross_kv(m_, p_, Lc_, slot, layer);
 
                 ggml_context* c = make_ctx(max_nodes);
                 try {
@@ -1496,10 +1530,8 @@ std::vector<float> D3DRunner::forward(const std::vector<float>& x_in, float t, c
                                        p_, &per.pad_masks, roots);
                     h = ggml_add(c, h, ggml_mul(c, hh, gate_msa));
 
-                    hh = layernorm(c, h, 1e-6f, m_.get(b + ".norm2.weight"), m_.get(b + ".norm2.bias"));
-                    hh = d3d_cross_attn(c, m_, b + ".attn2", hh, per.slots[slot].cond, Lc_, p_,
-                                        kv.first, kv.second, &per.pad_masks);
-                    h = ggml_add(c, h, hh);
+                    h = cross_residual(c, m_, b, h, skip_cross ? nullptr : cs.cond, Lc_, p_,
+                                       kv.first, kv.second, &per.pad_masks);
 
                     hh = layernorm(c, h, 1e-6f, m_.get(b + ".norm3.weight"), m_.get(b + ".norm3.bias"));
                     hh = modulate(c, hh, scale_mlp, shift_mlp);
@@ -1538,6 +1570,7 @@ std::vector<float> D3DRunner::forward(const std::vector<float>& x_in, float t, c
 
     // Fallback uncached path (still omits unused skips on even depth).
     std::vector<float> t_emb = run_t_embed(t * p_.time_factor, false);
+    const bool is_zero_cond = zero_context(cond, (size_t)p_.context_dim * Lc_);
     std::vector<float> s = run_x_embed(x_in, false);
     std::vector<std::vector<ggml_fp16_t>> skips;
     skips.reserve((size_t)n_pops);
@@ -1549,7 +1582,7 @@ std::vector<float> D3DRunner::forward(const std::vector<float>& x_in, float t, c
             skips.pop_back();
             skip_ptr = &skip_buf;
         }
-        s = run_block(layer, s, skip_ptr, t_emb, cond);
+        s = run_block(layer, s, skip_ptr, t_emb, cond, is_zero_cond);
         if (layer >= min_skip_layer && layer < half) {
             skips.push_back(f32_to_f16_vec(s));
         }

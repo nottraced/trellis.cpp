@@ -77,7 +77,7 @@ private:
     std::vector<float> run_x_embed(const std::vector<float>& x_in, bool use_persistent);
     std::vector<float> run_block(int layer, const std::vector<float>& s_in,
                                  const std::vector<float>* skip_in,
-                                 const std::vector<float>& t_emb, const float* cond);
+                                 const std::vector<float>& t_emb, const float* cond, bool is_zero_cond);
     std::vector<float> run_windowed_attn_only(const std::string& pre, const std::vector<float>& compact);
     std::vector<float> run_decoder(const std::vector<float>& x_raw, const std::vector<float>& s);
     std::vector<float> run_decoder_gpu(const std::vector<float>& x_raw, int cur_h);

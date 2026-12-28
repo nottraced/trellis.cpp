@@ -1,8 +1,19 @@
 #pragma once
 
 #include "ggml.h"
+#include "direct3d_dit.h"
+#include "trellis_model.h"
 
 namespace trellis::d3d_detail {
+
+struct PadMaskCache;
+
+bool zero_context(const float* cond, size_t count);
+bool can_skip_cross(const Model& m, const std::string& block, bool is_zero_cond);
+
+ggml_tensor* cross_residual(ggml_context* c, const Model& m, const std::string& block,
+                            ggml_tensor* h, ggml_tensor* cond, int64_t Lc, const D3DParams& p,
+                            ggml_tensor* cached_k, ggml_tensor* cached_v, PadMaskCache* masks);
 
 // Only the small, exact SDPA windows use strided batched GEMM with FA enabled.
 // The batch is heads, not windows. Align the local matrix dimensions for rocBLAS
