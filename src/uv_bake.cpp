@@ -173,6 +173,60 @@ void telea_inpaint(std::vector<uint8_t>& base, std::vector<uint8_t>& mr,
         }
     }
 }
+struct FlatU64F32Map {
+    static constexpr uint64_t kEmpty = UINT64_MAX;
+    struct Entry { uint64_t key = kEmpty; float val = 0.f; };
+    std::vector<Entry> table;
+    std::vector<size_t> used;
+    size_t count = 0;
+    static inline size_t hash64(uint64_t x) {
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27; x *= 0x94d049bb133111ebull;
+        x ^= x >> 31; return (size_t)x;
+    }
+    void reserve(size_t expected) {
+        size_t need = 16;
+        const size_t min_cap = expected + expected / 2 + expected / 3 + 16;
+        while (need < min_cap) need <<= 1;
+        if (need > table.size()) rehash(need);
+    }
+    void clear() {
+        if (count == 0) return;
+        if (used.size() * 4 < table.size()) {
+            for (size_t i : used) table[i] = Entry{};
+        } else {
+            std::fill(table.begin(), table.end(), Entry{});
+        }
+        used.clear();
+        count = 0;
+    }
+    void rehash(size_t new_cap) {
+        std::vector<Entry> nt(new_cap);
+        used.clear();
+        used.reserve(new_cap / 2);
+        const size_t mask = new_cap - 1;
+        for (const Entry& e : table) {
+            if (e.key == kEmpty) continue;
+            size_t i = hash64(e.key) & mask;
+            while (nt[i].key != kEmpty) i = (i + 1) & mask;
+            nt[i] = e;
+            used.push_back(i);
+        }
+        table.swap(nt);
+    }
+    inline void add(uint64_t key, float delta) {
+        if (table.empty() || (count + 1) * 10 >= table.size() * 6)
+            rehash(table.empty() ? 16 : table.size() * 2);
+        const size_t mask = table.size() - 1;
+        size_t i = hash64(key) & mask;
+        while (true) {
+            Entry& e = table[i];
+            if (e.key == key) { e.val += delta; return; }
+            if (e.key == kEmpty) { e.key = key; e.val = delta; used.push_back(i); ++count; return; }
+            i = (i + 1) & mask;
+        }
+    }
+};
 }  // namespace
 
 void decimate_cluster(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
@@ -1132,61 +1186,6 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                 fedge[(size_t)i * 3 + j] = std::sqrt(dx*dx + dy*dy + dz*dz);
             }
         }
-        // Reusable flat open-addressing map for chart-pair shared boundary length (zero node allocs/round).
-        struct FlatU64F32Map {
-            static constexpr uint64_t kEmpty = UINT64_MAX;
-            struct Entry { uint64_t key = kEmpty; float val = 0.f; };
-            std::vector<Entry> table;
-            std::vector<size_t> used;
-            size_t count = 0;
-            static inline size_t hash64(uint64_t x) {
-                x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
-                x ^= x >> 27; x *= 0x94d049bb133111ebull;
-                x ^= x >> 31; return (size_t)x;
-            }
-            void reserve(size_t expected) {
-                size_t need = 16;
-                const size_t min_cap = expected + expected / 2 + expected / 3 + 16;
-                while (need < min_cap) need <<= 1;
-                if (need > table.size()) rehash(need);
-            }
-            void clear() {
-                if (count == 0) return;
-                if (used.size() * 4 < table.size()) {
-                    for (size_t i : used) table[i] = Entry{};
-                } else {
-                    std::fill(table.begin(), table.end(), Entry{});
-                }
-                used.clear();
-                count = 0;
-            }
-            void rehash(size_t new_cap) {
-                std::vector<Entry> nt(new_cap);
-                used.clear();
-                used.reserve(new_cap / 2);
-                const size_t mask = new_cap - 1;
-                for (const Entry& e : table) {
-                    if (e.key == kEmpty) continue;
-                    size_t i = hash64(e.key) & mask;
-                    while (nt[i].key != kEmpty) i = (i + 1) & mask;
-                    nt[i] = e;
-                    used.push_back(i);
-                }
-                table.swap(nt);
-            }
-            inline void add(uint64_t key, float delta) {
-                if (table.empty() || (count + 1) * 10 >= table.size() * 6)
-                    rehash(table.empty() ? 16 : table.size() * 2);
-                const size_t mask = table.size() - 1;
-                size_t i = hash64(key) & mask;
-                while (true) {
-                    Entry& e = table[i];
-                    if (e.key == key) { e.val += delta; return; }
-                    if (e.key == kEmpty) { e.key = key; e.val = delta; used.push_back(i); ++count; return; }
-                    i = (i + 1) & mask;
-                }
-            }
-        };
         const float kAreaW = 0.1f, kPerimW = 1e-4f, kMaxCost = 1.5707963f;
         struct Pair { int c0, c1; float len, cost; };
         std::vector<int> remap((size_t)NB);
