@@ -1,4 +1,5 @@
 #include "direct3d_dit.h"
+#include "direct3d_attn.h"
 #include "trellis_args.h"
 #include "trellis_model.h"
 #include "ggml.h"
@@ -268,6 +269,11 @@ static T* sdpa_permuted(ggml_context* c, ggml_backend_t backend, T* q, T* k, T* 
                         PadMaskCache* mask_cache) {
     const int64_t hd = q->ne[0], Lq = q->ne[1], nh = q->ne[2], Lk = k->ne[1];
     const float scale = 1.0f / std::sqrt((float)hd);
+
+    if (Lq == Lk && d3d_detail::window_pad(Lk) &&
+        std::strncmp(ggml_backend_name(backend), "ROCm", 4) == 0) {
+        return d3d_detail::small_window(c, q, k, v, scale);
+    }
 
     // For tiny windows (< 256 keys) or when --no-fa is set, exact SDPA avoids FA padding issues.
     if (g_no_fa || Lk < 256) {
@@ -774,6 +780,21 @@ D3DRunner::D3DRunner(const Model& m, const D3DParams& p,
     : m_(m), p_(p), N_((int)coords.size()), Lc_(n_cond) {
     win0_ = d3d_window_partition(coords, p_.window_size, 0);
     win1_ = d3d_window_partition(coords, p_.window_size, p_.shift_window);
+
+    if (std::strncmp(ggml_backend_name(m_.backend), "ROCm", 4) == 0) {
+        int padded = 0, extra = 0;
+        for (const auto* win : { &win0_, &win1_ }) {
+            for (int len : win->lens) {
+                const int pad = (int)d3d_detail::window_pad(len);
+                padded += pad != 0;
+                extra += pad;
+            }
+        }
+        if (extra) {
+            printf("      [d3d] ROCm SDPA: N=%d padded_windows=%d pad_n=%d (local only)\n", N_, padded, extra);
+            std::fflush(stdout);
+        }
+    }
 
     // Precompute 3D interleaved-pair RoPE tables [N * (head_dim / 2)].
     const int hd = p_.hidden_size / p_.num_heads;
