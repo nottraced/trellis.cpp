@@ -74,6 +74,22 @@ CameraParams pixal3d_camera_view(const CameraParams& base, float az_deg, float e
     return cam;
 }
 
+CameraParams pixal3d_relative_camera(const CameraParams& main, const CameraParams& view) {
+    if (!main.rotated) return view;
+    auto dot = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    };
+    auto relative = [&](const std::array<float, 3>& axis) {
+        return std::array<float, 3>{dot(main.right, axis), dot(main.up, axis), dot(main.back, axis)};
+    };
+    CameraParams cam = view;
+    cam.right = relative(view.right);
+    cam.up = relative(view.up);
+    cam.back = relative(view.back);
+    cam.rotated = true;
+    return cam;
+}
+
 void pixal3d_project_point(float gx, float gy, float gz, const CameraParams& cam,
                            int image_resolution, float& px, float& py, float& depth) {
     // ProjGrid rotates the grid into Blender axes with [[1,0,0],[0,0,-1],[0,1,0]] and halves it
@@ -266,6 +282,29 @@ ProjCond pixal3d_proj_cond(const std::vector<float>& dino, int S, int grid_res, 
 
     proj_stats(out, N, pts, S);
     return out;
+}
+
+ProjCond pixal3d_ss_multiview(const std::vector<Pixal3DView>& views) {
+    if (views.empty()) throw std::invalid_argument("pixal3d: missing SS views");
+    const auto& main = views.front().camera;
+    CameraParams front;
+    front.camera_angle_x = main.camera_angle_x;
+    front.mesh_scale = main.mesh_scale;
+    front.distance = main.distance;
+    auto project = [](const Pixal3DView& v, const CameraParams& cam) {
+        return pixal3d_proj_cond(v.dino, 512, 16, D_DINO, cam, nullptr, nullptr, nullptr, 0);
+    };
+    ProjCond sum = project(views.front(), front);
+    if (views.size() == 1) return sum;
+    for (size_t i = 1; i < views.size(); ++i) {
+        const auto pc = project(views[i], pixal3d_relative_camera(main, views[i].camera));
+        // Border-clamped samples contribute equally, even outside the image.
+        for (size_t j = 0; j < sum.proj.size(); ++j) sum.proj[j] += pc.proj[j];
+        for (size_t j = 0; j < sum.global.size(); ++j) sum.global[j] += pc.global[j];
+    }
+    for (float& x : sum.proj) x /= (float)views.size();
+    for (float& x : sum.global) x /= (float)views.size();
+    return sum;
 }
 
 } // namespace trellis

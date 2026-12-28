@@ -27,7 +27,7 @@ struct ViewSpec {
     float el_deg = 0.0f;   // +90 top, -90 bottom
 };
 
-enum class FrontAxis { NegY, PosY, PosX, NegX, PosZ, RefZ, RefX };
+enum class FrontAxis { NegY, PosY, PosX, NegX, RefZ, RefX };
 
 struct BlendParams {
     float     temperature = 2.0f;
@@ -43,7 +43,7 @@ constexpr int kMaxViews = 12;
 // az may be a name: front|back|left|right|top|bottom = (0,0) (180,0) (270,0) (90,0) (0,90)
 // (0,-90); an explicit elevation after a name overrides the name's own.
 bool parse_view_spec(const std::string& s, ViewSpec& out, std::string& error);
-// -y (default for TRELLIS.2) | +y | +x | -x | +z (default for Pixal3D) | ref-z | ref-x
+// -y (default) | +y | +x | -x | ref-z | ref-x
 bool parse_front_axis(const std::string& s, FrontAxis& out);
 const char* front_axis_name(FrontAxis f);
 

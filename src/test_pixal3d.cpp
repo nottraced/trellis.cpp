@@ -9,6 +9,7 @@
 //
 //   trellis-test-pixal3d
 #include "pixal3d.h"
+#include "flow_runner.h"
 #include "trellis_args.h"
 #include <array>
 #include <cmath>
@@ -278,6 +279,55 @@ int main() {
                 ++bad;
             }
         }
+    }
+
+    // Relative orbit poses: the first camera defines the front even when it is elevated.
+    {
+        const auto first = trellis::pixal3d_camera_view(cam, 90, 30);
+        const auto next = trellis::pixal3d_camera_view(cam, 90, 60);
+        const auto rel = trellis::pixal3d_relative_camera(first, next);
+        if (std::fabs(rel.back[1] - 0.5f) > 1e-6f || std::fabs(rel.back[2] - 0.8660254f) > 1e-6f)
+            ++bad;
+    }
+
+    // Distinct per-token prefixes and spatial ramps expose wrong view weights or camera reuse.
+    {
+        std::vector<float> a(1029 * 1024), b(a.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = (float)(i / 1024);
+            b[i] = 2.0f * a[i] + 3.0f;
+        }
+        const auto right = trellis::pixal3d_camera_view(cam, 90, 0);
+        const auto front_pc = trellis::pixal3d_proj_cond(a, 512, 16, 1024, cam, nullptr, nullptr, nullptr, 0);
+        const auto right_pc = trellis::pixal3d_proj_cond(b, 512, 16, 1024, right, nullptr, nullptr, nullptr, 0);
+        const auto single = trellis::pixal3d_ss_multiview({{a, right}});
+        if (single.global != front_pc.global || single.proj != front_pc.proj) ++bad;
+        const auto mean = trellis::pixal3d_ss_multiview({{a, cam}, {b, right}});
+        for (size_t i = 0; i < mean.global.size(); ++i)
+            if (mean.global[i] != (a[i] + b[i]) / 2) { ++bad; break; }
+        for (size_t i = 0; i < mean.proj.size(); ++i)
+            if (mean.proj[i] != (front_pc.proj[i] + right_pc.proj[i]) / 2) { ++bad; break; }
+        // Cell 4095 projects beyond the top-right and top-left edges respectively.
+        // Neither contribution is masked or downweighted.
+        if (mean.proj[4095 * 1024] != (a[36 * 1024] + b[5 * 1024]) / 2) {
+            printf("  FAIL: out-of-frame border mean\n");
+            ++bad;
+        }
+
+        trellis::SamplerParams sp;
+        sp.guidance_rescale = 0.7f;
+        sp.rescale_t = 5.0f;
+        int pos = 0, neg = 0;
+        const std::vector<float> zeros(mean.global.size());
+        auto fwd = [&](const std::vector<float>& x, float, const trellis::FlowCond& c) {
+            if (c.proj == mean.proj.data() && c.cond == mean.global.data()) ++pos;
+            else if (!c.proj && c.cond == zeros.data()) ++neg;
+            else ++bad;
+            return x;
+        };
+        trellis::sample_flow(fwd, {1, 2, 3, 4}, {mean.global.data(), mean.proj.data()},
+                             {zeros.data(), nullptr}, sp);
+        if (pos != 12 || neg != 10) { printf("  FAIL: SS forwards %d + %d\n", pos, neg); ++bad; }
     }
 
     // Invalid view angle rejection.

@@ -83,6 +83,8 @@ MANIFEST = {
 # proj-conditioned and there is no res-512 texture flow. The decoders are byte-identical to
 # TRELLIS.2's, so they are converted from whichever tree is on disk.
 PIXAL3D_MANIFEST = {
+    "ss_flow_mv":     (f"{PIXAL3D}/ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.safetensors",
+                       f"{PIXAL3D}/ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.json",     "pixal3d-ss-flow"),
     "ss_flow":        (f"{PIXAL3D}/ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors",
                        f"{PIXAL3D}/ckpts/ss_flow_img_dit_1_3B_64_bf16.json",        "pixal3d-ss-flow"),
     "shape_flow_512": (f"{PIXAL3D}/ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
@@ -243,7 +245,7 @@ def convert(component):
         return
 
     # Dense RoPE phases are regenerated from coordinates by make_dense_runner.
-    skip_names = {"rope_phases"} if component == "ss_flow" else set()
+    skip_names = {"rope_phases"} if component in ("ss_flow", "ss_flow_mv") else set()
     for name, arr in read_safetensors(src, skip_names):
         # ggml is max 4-D. Two distinct 5-D conv layouts:
         if arr.ndim == 5:
@@ -274,7 +276,7 @@ def convert(component):
 if __name__ == "__main__":
     # Optional components are converted only when named (their checkpoints are not part of the
     # default download).
-    OPTIONAL = {"shape_enc"}
+    OPTIONAL = {"shape_enc", "ss_flow_mv"}
     comps = sys.argv[1:] or [c for c in MANIFEST if c not in OPTIONAL]
     print(f"converting {len(comps)} component(s) -> {OUT}")
     for c in comps:

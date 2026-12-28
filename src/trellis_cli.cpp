@@ -1174,9 +1174,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     const std::string& outglb = cfg.output;
     const std::string& M = cfg.models;
     const int gpu = cfg.gpu;
-    const bool cascade = cfg.cascade;   // 1024 cascade is the TRELLIS default; --res 512 forces the light path
-
-    // Views. resolve_views also rejects unsupported combinations (Direct3D / --texture-mesh / pixal3d --refine-mesh).
+    const bool pix = cfg.family == trellis::ModelFamily::Pixal3D;
     std::vector<trellis::ViewSpec> views;
     trellis::BlendParams blend;
     {
@@ -1187,8 +1185,23 @@ int trellis_run(const trellis::TrellisParams& settings) {
         }
     }
     const int V = (int)views.size();
-    auto mv_on = [&](unsigned bit) { return V > 1 && (cfg.mv_stages & bit) != 0; };
-    if (V > 1) {
+    const bool pix_mv = pix && V > 1;
+    const std::string ss_path = M + (pix_mv ? "/pixal3d_ss_flow_mv.gguf" :
+                                     pix ? "/pixal3d_ss_flow.gguf" : "/ss_flow.gguf");
+    // Only TRELLIS.2 blends velocities. Pixal3D fuses SS inputs once before sampling.
+    auto mv_on = [&](unsigned bit) { return !pix && V > 1 && (cfg.mv_stages & bit) != 0; };
+    if (pix_mv) {
+        if (!cfg.bg_only && !std::ifstream(ss_path, std::ios::binary)) {
+            fprintf(stderr, "[trellis] Pixal3D multi-view requires a readable %s\n", ss_path.c_str());
+            return 1;
+        }
+        if (!cfg.res_explicit) cfg.set_res(512);
+        if (!cfg.cascade) {
+            if (!cfg.shape_steps) cfg.shape_steps = 1;
+            if (!cfg.gsh_explicit) cfg.gsh = 1.0f;
+        }
+        printf("[mv] Pixal3D SS averages %d views, shape and texture use view 0\n", V);
+    } else if (V > 1) {
         printf("[mv] %d views, front-axis %s, tau %.2f, yaw offset %.1f, stages%s%s%s\n", V,
                trellis::front_axis_name(blend.front), blend.temperature, blend.yaw_offset,
                (mv_on(1) && cfg.refine_mesh.empty()) ? " ss" : "", mv_on(2) ? " shape" : "", mv_on(4) ? " tex" : "");
@@ -1202,7 +1215,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // --model pixal3d. Everything below the conditioning — sampler schedules, guidance, the SS /
     // shape / texture decoders, the remesh and the bake — is shared with TRELLIS.2; only how the
     // image enters each DiT changes. See pixal3d.h.
-    const bool pix = cfg.family == trellis::ModelFamily::Pixal3D;
+    const bool cascade = cfg.cascade;
     const bool reference = cfg.reference_crop && !pix && !cfg.direct3d &&
                            cfg.family == trellis::ModelFamily::Trellis && cfg.texture_mesh.empty();
     // Both families live in ONE model directory. The flows and NAF are family-specific and carry
@@ -1394,9 +1407,8 @@ int trellis_run(const trellis::TrellisParams& settings) {
         if (cfg.bg_only) { printf("[bg-only] done (%.1fs)\n", now() - t0); return 0; }
     }
 
-    // Raw [0,1] guides for NAF (view 0 cached; views 1.. converted on demand in build_proj_mv
-    // to keep host RAM low when multi-view is enabled). The DINOv3 branch wants the ImageNet-
-    // normalized tensor; NAF's image encoder wants the unnormalized one.
+    // Raw [0,1] guides for NAF. The DINOv3 branch wants the ImageNet-normalized tensor; NAF's
+    // image encoder wants the unnormalized one, so both are kept. (Only view 0 uses NAF.)
     vector<float> guide, guide1024;
     if (pix && cfg.naf) {
         guide = trellis::cutout_to_chw01(vd[0].cutout, vd[0].cut_sz, 512);
@@ -1412,11 +1424,11 @@ int trellis_run(const trellis::TrellisParams& settings) {
           for (int v = 0; v < V; ++v) {
               { vector<float> chw = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 512, reference);
                 vd[v].dino = trellis::dinov3_encode(m, chw, 512); }
-              if (cascade) {
+              if (cascade && (!pix || v == 0)) {
                   vector<float> chw1024 = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 1024, reference);
                   vd[v].dino1024 = trellis::dinov3_encode(m, chw1024, 1024);
               }
-              if (v > 0 && !(pix && cfg.naf)) std::vector<unsigned char>().swap(vd[v].cutout);
+              if (v > 0) std::vector<unsigned char>().swap(vd[v].cutout);
           }
       } catch (...) { m.free(); throw; }
       m.free(); }
@@ -1438,31 +1450,21 @@ int trellis_run(const trellis::TrellisParams& settings) {
     slat_stats("cond_512 (DINOv3@512)", cond);
     if (cascade) slat_stats("cond_1024 (DINOv3@1024)", cond1024);
     dt_dino = now() - st_t; st_t = now();
-    // Per-stage condition sets: view 0 is `cond` above. For TRELLIS.2, cross-attention reads the
-    // full DINOv3 stream. For Pixal3D, cross-attention reads the 5-token prefix (cls + registers)
-    // of each view's DINOv3 stream while the patch grid feeds per-view projection conditioning.
+    // Per-stage condition sets: view 0 is `cond` above; views 1.. are their full DINOv3 streams
+    // for TRELLIS.2. Pixal3D builds a separate fused SS condition below.
     CondSet cs512{ { cond.data() }, neg.data(), Lc }, cs1024{ { cond1024.data() }, neg1024.data(), Lc1024 };
-    for (int v = 1; v < V; ++v) {
-        if (pix) {
-            if (vd[v].dino.size() != dino.size() || (cascade && vd[v].dino1024.size() != dino1024.size()))
-                throw std::runtime_error("multi-view: view " + std::to_string(v) + " has a different DINOv3 token count");
-        } else {
-            if ((int)(vd[v].dino.size() / 1024) != Lc || (cascade && (int)(vd[v].dino1024.size() / 1024) != Lc1024))
-                throw std::runtime_error("multi-view: view " + std::to_string(v) + " has a different DINOv3 token count");
-        }
+    for (int v = 1; !pix && v < V; ++v) {
+        if ((int)(vd[v].dino.size() / 1024) != Lc || (cascade && (int)(vd[v].dino1024.size() / 1024) != Lc1024))
+            throw std::runtime_error("multi-view: view " + std::to_string(v) + " has a different DINOv3 token count");
         cs512.pos.push_back(vd[v].dino.data());
         if (cascade) cs1024.pos.push_back(vd[v].dino1024.data());
     }
-    // One multi-view flow run's conditioning: the stage's conds + per-token weights (+ per-view
-    // Pixal3D projection tensors when `pcs` is non-null).
-    auto make_mv = [&](const CondSet& cs, const vector<float>& w, int n_tok,
-                       const vector<trellis::ProjCond>* pcs = nullptr) {
+    // One multi-view flow run's conditioning: the stage's conds + per-token weights. `ref_res` is
+    // the stage flow's own resolution, used by the ref-* presets only.
+    auto make_mv = [&](const CondSet& cs, const vector<float>& w, int n_tok) {
         trellis::MultiViewCond mvc;
-        for (size_t v = 0; v < cs.pos.size(); ++v) {
-            const float* proj = (pcs && v < pcs->size()) ? (*pcs)[v].proj.data() : nullptr;
-            mvc.cond.push_back(trellis::FlowCond(cs.pos[v], proj));
-        }
-        mvc.neg = trellis::FlowCond(cs.neg, nullptr);
+        for (const float* c : cs.pos) mvc.cond.push_back(trellis::FlowCond(c));
+        mvc.neg = trellis::FlowCond(cs.neg);
         mvc.weights = w.data();
         mvc.n_tok = n_tok;
         return mvc;
@@ -1506,39 +1508,6 @@ int trellis_run(const trellis::TrellisParams& settings) {
                proj_ch == 2048 ? (want_naf ? ", NAF upsampled" : ", NAF DISABLED") : "");
         return pc;
     };
-    // Multi-view projection conditioning: loads NAF once for the stage, loops over views with
-    // each view's rotated orbit camera in Pixal3D's Y-up frame, then frees NAF before DitRunner.
-    auto build_proj_mv = [&](int grid_res, int S, int naf_out, int proj_ch,
-                             const vector<std::array<int,3>>* cds) {
-        const bool want_naf = (proj_ch == 2048) && cfg.naf;
-        trellis::Model nm;
-        ModelGuard nm_guard{nm};
-        if (want_naf) nm = trellis::Model::load(M + FP + "naf.gguf", gpu);
-        vector<trellis::ProjCond> pcs;
-        pcs.reserve((size_t)V);
-        const vector<float>& gd0 = (S == 1024) ? guide1024 : guide;
-        for (int v = 0; v < V; ++v) {
-            const vector<float>& dn = (S == 1024) ? vd[v].dino1024 : vd[v].dino;
-            const trellis::CameraParams vcam =
-                trellis::pixal3d_camera_view(cam, views[v].az_deg, views[v].el_deg, blend.yaw_offset);
-            printf("      [mv] proj view %d/%d (az %.1f el %.1f):\n",
-                   v + 1, V, views[v].az_deg, views[v].el_deg);
-            if (want_naf) {
-                if (v == 0) {
-                    pcs.push_back(trellis::pixal3d_proj_cond(dn, S, grid_res, proj_ch, vcam, cds, &nm, &gd0, naf_out));
-                } else {
-                    vector<float> gv = trellis::cutout_to_chw01(vd[v].cutout, vd[v].cut_sz, S);
-                    pcs.push_back(trellis::pixal3d_proj_cond(dn, S, grid_res, proj_ch, vcam, cds, &nm, &gv, naf_out));
-                }
-            } else {
-                pcs.push_back(trellis::pixal3d_proj_cond(dn, S, grid_res, proj_ch, vcam, cds, nullptr, nullptr, naf_out));
-            }
-        }
-        nm.free();
-        printf("      proj cond: %d views, grid %d^3, image %d, %d ch%s\n", V, grid_res, S, proj_ch,
-               proj_ch == 2048 ? (want_naf ? ", NAF upsampled" : ", NAF DISABLED") : "");
-        return pcs;
-    };
 
     vector<std::array<int,3>> coords;
     // Refine: the fine coords @R come from the input mesh; no sparse-structure or LR stage runs.
@@ -1579,18 +1548,20 @@ int trellis_run(const trellis::TrellisParams& settings) {
     } else {
     printf("[3/6] sparse-structure flow + decode\n");
     {
-        trellis::Model m = trellis::Model::load(M + FP + "ss_flow.gguf", gpu);
+        trellis::Model m = trellis::Model::load(ss_path, gpu);
         ModelGuard flow_guard{m};
         trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         // The sparse-structure DiT is dense at 16^3, and Pixal3D's SS stage projects a 16^3 grid,
         // so its proj tokens line up one-to-one with the DiT tokens in the same x-major order.
         trellis::ProjCond pc;
-        vector<trellis::ProjCond> pcs;
-        if (pix) {
-            if (mv_on(1)) pcs = build_proj_mv(16, 512, 0, p.proj_ch, nullptr);
-            else          pc  = build_proj(16, 512, 0, p.proj_ch, nullptr);
-        }
+        if (pix_mv) {
+            if (p.proj_ch != 1024) throw std::runtime_error("Pixal3D MV SS requires 1024 projection channels");
+            vector<trellis::Pixal3DView> inputs;
+            for (int v = 0; v < V; ++v)
+                inputs.push_back({vd[v].dino, trellis::pixal3d_camera_view(cam, views[v].az_deg, views[v].el_deg)});
+            pc = trellis::pixal3d_ss_multiview(inputs);
+        } else if (pix) pc = build_proj(16, 512, 0, p.proj_ch, nullptr);
         p.allow_const_neg = V == 1 && !pix && cfg.gss != 1.0f;
         std::unique_ptr<trellis::DitRunner> run(trellis::make_dense_runner(m, p, 16, Lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
@@ -1601,10 +1572,10 @@ int trellis_run(const trellis::TrellisParams& settings) {
         if (mv_on(1)) {
             const vector<float> w = trellis::view_weights_dense(16, views, blend);
             log_weights("ss", w);
-            z = trellis::sample_flow_mv(fwd, noise(8*4096), make_mv(cs512, w, 4096, pix ? &pcs : nullptr), sp);  // [8,4096]
+            z = trellis::sample_flow_mv(fwd, noise(8*4096), make_mv(cs512, w, 4096), sp);  // [8,4096]
         } else {
             z = trellis::sample_flow(fwd, noise(8*4096),
-                    trellis::FlowCond(cond.data(), pix ? pc.proj.data()     : nullptr),
+                    trellis::FlowCond(pix_mv ? pc.global.data() : cond.data(), pix ? pc.proj.data() : nullptr),
                     trellis::FlowCond(neg.data(),  nullptr), sp);  // [8,4096] ne0=8
         }
         run.reset(); m.free();
@@ -1653,11 +1624,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
         trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         trellis::ProjCond pc;
-        vector<trellis::ProjCond> pcs;
-        if (pix) {
-            if (mv_on(2)) pcs = build_proj_mv(grid_res, S, naf_out, p.proj_ch, &cds);
-            else          pc  = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
-        }
+        if (pix) pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
         p.allow_const_neg = V == 1 && !pix && cfg.gsh != 1.0f;
         std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, cds, lc));
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
@@ -1669,7 +1636,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             const int rr = blend.ref_norm() ? (ref_res > 0 ? ref_res : flow_model_resolution(path)) : 0;
             const vector<float> w = trellis::view_weights_sparse(cds, grid_res, views, blend, rr);
             log_weights("shape", w);
-            sn = trellis::sample_flow_mv(fwd, noise((size_t)32*n), make_mv(cs, w, n, pix ? &pcs : nullptr), sp);   // [32,n]
+            sn = trellis::sample_flow_mv(fwd, noise((size_t)32*n), make_mv(cs, w, n), sp);   // [32,n]
         } else {
             sn = trellis::sample_flow(fwd, noise((size_t)32*n),
                      trellis::FlowCond(cnd,  pix ? pc.proj.data()     : nullptr),
@@ -1928,11 +1895,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             trellis::DiTParams p; p.in_ch = 64; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
             p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
             trellis::ProjCond pc;
-            vector<trellis::ProjCond> pcs;
-            if (pix) {
-                if (mv_on(4)) pcs = build_proj_mv(tgrid, tS, tnaf, p.proj_ch, &tcoords);
-                else          pc  = build_proj(tgrid, tS, tnaf, p.proj_ch, &tcoords);
-            }
+            if (pix) pc = build_proj(tgrid, tS, tnaf, p.proj_ch, &tcoords);
             std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, tcoords, tlc));
             trellis::FlowFwd fwd = [&](const vector<float>& st, float ts, const trellis::FlowCond& c) {
                 vector<float> x64((size_t)64 * tN);
@@ -1949,7 +1912,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
                 const int rr = blend.ref_norm() ? flow_model_resolution(tflow) : 0;
                 const vector<float> w = trellis::view_weights_sparse(tcoords, tgrid, views, blend, rr);
                 log_weights("tex", w);
-                texlat = trellis::sample_flow_mv(fwd, std::move(initial), make_mv(tcs, w, tN, pix ? &pcs : nullptr), sp);  // [32,tN]
+                texlat = trellis::sample_flow_mv(fwd, std::move(initial), make_mv(tcs, w, tN), sp);  // [32,tN]
             } else {
                 texlat = trellis::sample_flow(fwd, std::move(initial),
                              trellis::FlowCond(tcond, pix ? pc.proj.data()     : nullptr),

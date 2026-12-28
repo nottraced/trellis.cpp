@@ -43,6 +43,9 @@ CameraParams pixal3d_camera(float camera_angle_x, float mesh_scale = 1.0f,
 CameraParams pixal3d_camera_view(const CameraParams& base, float az_deg, float el_deg,
                                  float yaw_offset = 0.0f);
 
+// Express an orbit pose in the main view's frame (F * inverse(C0) * Ci).
+CameraParams pixal3d_relative_camera(const CameraParams& main, const CameraParams& view);
+
 // Project a point expressed in normalized grid coordinates [-1, 1]^3 into pixel coordinates
 // (px, py) and positive-in-front camera depth in an `image_resolution`-sized frame.
 void pixal3d_project_point(float gx, float gy, float gz, const CameraParams& cam,
@@ -63,6 +66,13 @@ struct ProjCond {
     int proj_ch = 1024;
     int n_global = 5;
 };
+
+// Upstream multiview_fusion="average": stream one SS projection at a time.
+struct Pixal3DView {
+    const std::vector<float>& dino;
+    CameraParams camera;
+};
+ProjCond pixal3d_ss_multiview(const std::vector<Pixal3DView>& views);
 
 // Build the projection conditioning for one stage.
 //   dino      : full dinov3_encode output, [1024, 5 + (S/16)^2] channel-major.

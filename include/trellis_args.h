@@ -69,6 +69,7 @@ struct TrellisParams {
     // proj input — accepted only as a way to run without naf.gguf.
     bool naf = true;
 
+    bool res_explicit = false, gsh_explicit = false;  // preserve overrides of Sprint3D hybrid defaults
     bool cascade    = true;     // 1024 cascade (default); --res 512 selects the light path
     int  hr_res     = 1024;     // HR cascade target resolution (1024 / 1536)
     int  max_tokens = 49152;    // HR token budget (backoff floors at 1024)
@@ -140,8 +141,7 @@ struct TrellisParams {
     std::vector<ViewSpec> views;  // --view PATH[:AZ[:EL]] (repeatable). `image` (positional or
                                   //   --image) is the front view and comes first.
     float       blend_temp = 2.0f;   // --blend-temp: softmax temperature of the per-token blend
-    std::string front_axis = "-y";   // --front-axis -y|+y|+x|-x|+z|ref-z|ref-x (pixal3d defaults to +z when unset)
-    bool        front_axis_explicit = false;
+    std::string front_axis = "-y";   // --front-axis -y|+y|+x|-x|ref-z|ref-x
     float       yaw_offset = 0.0f;   // --yaw-offset DEG, added to every view's azimuth
     unsigned    mv_stages  = 7;      // --mv-stages ss,shape,tex (bit0 ss, bit1 shape, bit2 tex)
 
@@ -165,6 +165,7 @@ struct TrellisParams {
 
     // 512 -> light single-res path; 1024/1536 -> cascade with that HR target.
     void set_res(int res) {
+        res_explicit = true;
         if (res <= 512) { cascade = false; hr_res = 512; }
         else            { cascade = true;  hr_res = res; }
     }

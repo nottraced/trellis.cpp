@@ -103,10 +103,8 @@ bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& erro
         return false;
     }
     if (!std::isfinite(p.yaw_offset)) { error = "yaw-offset must be finite"; return false; }
-    if (!p.front_axis_explicit && p.family == ModelFamily::Pixal3D) {
-        bp.front = FrontAxis::PosZ;
-    } else if (!parse_front_axis(p.front_axis, bp.front)) {
-        error = "front-axis must be one of -y, +y, +x, -x, +z, ref-z, ref-x (got '" + p.front_axis + "')";
+    if (!parse_front_axis(p.front_axis, bp.front)) {
+        error = "front-axis must be one of -y, +y, +x, -x, ref-z, ref-x (got '" + p.front_axis + "')";
         return false;
     }
     bp.temperature = p.blend_temp;
@@ -131,7 +129,11 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
     BlendParams bp;
     if (!blend_params_of(p, bp, error)) return false;
     if (p.family == ModelFamily::Pixal3D && !p.refine_mesh.empty()) {
-        error = "--model pixal3d does not support --refine-mesh; use --model trellis.";
+        error = "--model pixal3d does not support --refine-mesh";
+        return false;
+    }
+    if (p.family == ModelFamily::Pixal3D && v.size() > 1 && p.mv_stages != 1 && p.mv_stages != 7) {
+        error = "Pixal3D multi-view requires --mv-stages ss (default all also uses SS only)";
         return false;
     }
     if ((p.family == ModelFamily::Direct3D || p.direct3d || !p.texture_mesh.empty()) &&
@@ -169,18 +171,21 @@ void print_usage(const char* argv0, bool server) {
         "                          object's right as seen from the front (viewer +X), 180 back,\n"
         "                          270 left; EL +90 top. AZ may be a name: front|back|left|\n"
         "                          right|top|bottom. The positional/--image input is view 0\n"
-        "                          (front). Up to 12 views; each costs one flow forward per step.\n"
+        "                          (front). Up to 12 views; TRELLIS uses one forward per view per step.\n"
         "                            trellis-cli front.png out.glb --view back.png:180\n"
         "                            trellis-cli --view f.png:0 --view r.png:90 --view b.png:180\n"
         "                                        --view l.png:270 -o out.glb\n"
         "      --blend-temp F      multi-view blend sharpness (softmax temperature, default 2.0)\n"
-        "      --front-axis NAME   where the object's front lies on the latent grid: -y (default for\n"
-        "                          trellis, TRELLIS canonical) | +y | +x | -x | +z (default for\n"
-        "                          pixal3d, Y-up camera on +z) | ref-z | ref-x (the last two\n"
+        "      --front-axis NAME   where the object's front lies on the latent grid: -y (default,\n"
+        "                          TRELLIS canonical) | +y | +x | -x | ref-z | ref-x (the last two\n"
         "                          reproduce ComfyUI-Trellis2's front_axis 'z' / 'x' exactly)\n"
         "      --yaw-offset DEG    added to every view's azimuth (default 0)\n"
         "      --mv-stages LIST    stages that blend views: ss,shape,tex | all | none (default all;\n"
         "                          the others use the first view only)\n"
+        "                          Pixal3D accepts ss or all. Both average features for SS only,\n"
+        "                          require pixal3d_ss_flow_mv.gguf and use view 0 for shape/tex.\n"
+        "                          Defaults to Sprint3D 512, one shape step, --gsh 1. Blend flags\n"
+        "                          and yaw offset apply only to TRELLIS.\n"
         "      --refine-mesh PATH  re-generate an existing mesh (.glb/.gltf/.obj) from the view(s):\n"
         "                          its voxels fix the shape SLAT coordinates; the sparse-structure\n"
         "                          and LR stages are skipped\n"
@@ -338,9 +343,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   p.blend_temp = f; }
         else if (a == "--front-axis")           { const char* v = need(a.c_str()); if (!v) return false;
                                                   FrontAxis fa;
-                                                  if (!parse_front_axis(v, fa)) { fprintf(stderr, "[trellis] --front-axis must be one of -y, +y, +x, -x, +z, ref-z, ref-x\n"); return false; }
-                                                  p.front_axis = v;
-                                                  p.front_axis_explicit = true; }
+                                                  if (!parse_front_axis(v, fa)) { fprintf(stderr, "[trellis] --front-axis must be one of -y, +y, +x, -x, ref-z, ref-x\n"); return false; }
+                                                  p.front_axis = v; }
         else if (a == "--yaw-offset")           { const char* v = need(a.c_str()); if (!v) return false;
                                                   char* end = nullptr; const float f = std::strtof(v, &end);
                                                   if (end == v || *end || !std::isfinite(f)) { fprintf(stderr, "[trellis] --yaw-offset must be a number of degrees\n"); return false; }
@@ -468,7 +472,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--require-gpu")          { p.require_gpu = true; }
         else if (a == "--threads")              { const char* v = need(a.c_str()); if (!v) return false; p.threads = atoi(v); }
         else if (a == "--gss")                  { const char* v = need(a.c_str()); if (!v) return false; p.gss = (float)atof(v); }
-        else if (a == "--gsh")                  { const char* v = need(a.c_str()); if (!v) return false; p.gsh = (float)atof(v); }
+        else if (a == "--gsh")                  { const char* v = need(a.c_str()); if (!v) return false; p.gsh = (float)atof(v); p.gsh_explicit = true; }
         else if (a == "--host")                 { const char* v = need(a.c_str()); if (!v) return false; p.host = v; }
         else if (a == "--port")                 { const char* v = need(a.c_str()); if (!v) return false; p.port = atoi(v); }
         else if (a == "--voxply")               { p.voxply = true; }

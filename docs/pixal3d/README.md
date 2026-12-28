@@ -203,7 +203,8 @@ export PIXAL3D_MODELS=/path/to/TencentARC-Pixal3D    # the ckpts/ tree
 export TRELLIS_GGUF_OUT=/path/to/models
 export NAF_CKPT=/path/to/naf_release.pth             # optional; defaults to $PIXAL3D_MODELS/naf/
 
-python tools/convert.py             # everything
+python tools/convert.py             # standard single-view components
+python tools/convert.py ss_flow_mv  # optional ss_flow_img_dit_1_3B_64_bf16_mv checkpoint
 python tools/convert.py naf         # just the upsampler
 ```
 
@@ -313,7 +314,7 @@ Mismatched weights fail fast rather than producing garbage:
 - **NAF's pre-downsample branch is not implemented.** It only triggers when the guide
   exceeds 4× the NAF target, which no Pixal3D stage does; the code refuses rather than
   diverging if a stage ever would.
-- **Multi-view conditioning (`--view`).** Supported via zero-shot per-view orbit camera
-  projection and Y-up (`+z`) velocity blending over the single-view weights (see
-  [`docs/spec/30-multiview.md`](../spec/30-multiview.md)); separate `_mv` checkpoints are
-  not yet supported.
+- **Multiple views** require `pixal3d_ss_flow_mv.gguf` for sparse structure.
+  Shape and texture use view 0. The default multi-view configuration assumes
+  Sprint3D 512 one-step shape weights. See [multi-view usage](../spec/30-multiview.md#pixal3d-ss-and-sprint3d-hybrid)
+  for camera angles and standard Pixal3D shape settings.

@@ -361,9 +361,8 @@ bool apply_common_fields(const httplib::Request& req, trellis::TrellisParams& p,
     if (req.has_file("front_axis")) {
         const std::string& v = req.get_file_value("front_axis").content;
         trellis::FrontAxis fa;
-        if (!trellis::parse_front_axis(v, fa)) { bad_request(res, "front_axis must be one of -y, +y, +x, -x, +z, ref-z, ref-x"); return false; }
+        if (!trellis::parse_front_axis(v, fa)) { bad_request(res, "front_axis must be one of -y, +y, +x, -x, ref-z, ref-x"); return false; }
         p.front_axis = v;
-        p.front_axis_explicit = true;
     }
     if (req.has_file("yaw_offset")) {
         const std::string& v = req.get_file_value("yaw_offset").content;
@@ -513,9 +512,8 @@ std::shared_ptr<Job> make_job(const httplib::Request& req, httplib::Response& re
             bad_request(res, "at most " + std::to_string(trellis::kMaxViews) + " images are supported");
             return nullptr;
         }
-        if ((images.size() > 1 || refine) && p.family == trellis::ModelFamily::Pixal3D) {
-            bad_request(res, "--model pixal3d does not support multi-view conditioning (--view) or --refine-mesh yet;"
-                             " use --model trellis, or pass a single image.");
+        if (refine && p.family == trellis::ModelFamily::Pixal3D) {
+            bad_request(res, "--model pixal3d does not support --refine-mesh");
             return nullptr;
         }
         const bool has_tex_mesh = req.has_file("texture_mesh");

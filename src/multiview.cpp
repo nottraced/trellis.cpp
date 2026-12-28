@@ -46,7 +46,6 @@ Preset preset_of(FrontAxis f) {
         case FrontAxis::PosY: return { { {0, -1}, {2, +1}, {1, +1} } };   // gx=-X gy=Z  gz=Y
         case FrontAxis::PosX: return { { {2, +1}, {0, +1}, {1, +1} } };   // gx=Z  gy=X  gz=Y
         case FrontAxis::NegX: return { { {2, -1}, {0, -1}, {1, +1} } };   // gx=-Z gy=-X gz=Y
-        case FrontAxis::PosZ: return { { {0, +1}, {1, +1}, {2, +1} } };   // gx=X  gy=Y  gz=Z (Pixal3D Y-up)
         case FrontAxis::RefZ: return { { {2, +1}, {1, -1}, {0, +1} } };   // gx=Z  gy=-Y gz=X
         case FrontAxis::RefX: return { { {0, +1}, {1, +1}, {2, +1} } };   // gx=X  gy=Y  gz=Z
     }
@@ -79,7 +78,6 @@ bool parse_front_axis(const std::string& s, FrontAxis& out) {
     else if (s == "+y")    out = FrontAxis::PosY;
     else if (s == "+x")    out = FrontAxis::PosX;
     else if (s == "-x")    out = FrontAxis::NegX;
-    else if (s == "+z")    out = FrontAxis::PosZ;
     else if (s == "ref-z") out = FrontAxis::RefZ;
     else if (s == "ref-x") out = FrontAxis::RefX;
     else return false;
@@ -92,7 +90,6 @@ const char* front_axis_name(FrontAxis f) {
         case FrontAxis::PosY: return "+y";
         case FrontAxis::PosX: return "+x";
         case FrontAxis::NegX: return "-x";
-        case FrontAxis::PosZ: return "+z";
         case FrontAxis::RefZ: return "ref-z";
         case FrontAxis::RefX: return "ref-x";
     }
