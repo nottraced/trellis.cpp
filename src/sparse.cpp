@@ -32,6 +32,12 @@ public:
         x ^= x >> 16;
         return x;
     }
+    void clear() {
+        if (size_ > 0) {
+            std::fill(table_.begin(), table_.end(), Entry{});
+            size_ = 0;
+        }
+    }
     void reserve(size_t expected) {
         size_t need = 16;
         const size_t min_cap = expected + expected / 2 + expected / 3 + 16;
@@ -275,10 +281,11 @@ std::vector<float> sparse_convnext_streamed(const Model& m, const std::string& p
         std::vector<int32_t> globals;     // local column -> source column in feats_in
     };
     auto compact_neighbors = [](const std::vector<int32_t>& full, int full_n,
-                                int64_t r0, int nr, int sentinel) {
-        CompactNeighbors out;
+                                int64_t r0, int nr, int sentinel,
+                                CompactNeighbors& out, FlatI32Map& remap) {
         out.table.resize((size_t)27 * nr);
-        FlatI32Map remap;
+        out.globals.clear();
+        remap.clear();
         remap.reserve((size_t)nr * 2 + 1);
         for (int t = 0; t < 27; ++t) {
             for (int j = 0; j < nr; ++j) {
@@ -298,7 +305,6 @@ std::vector<float> sparse_convnext_streamed(const Model& m, const std::string& p
         }
         const int32_t local_sentinel = (int32_t)out.globals.size();
         for (int32_t& x : out.table) if (x < 0) x = local_sentinel;
-        return out;
     };
     auto gather_columns = [](const std::vector<float>& full, int ch,
                              const std::vector<int32_t>& globals) {
@@ -331,9 +337,11 @@ std::vector<float> sparse_convnext_streamed(const Model& m, const std::string& p
                 (long long)(budget / (1024 * 1024)));
 
     std::vector<float> out((size_t)C * N);
+    CompactNeighbors cn;
+    FlatI32Map remap;
     for (int64_t r0 = 0; r0 < N; r0 += chunk) {
         const int nr = (int)std::min<int64_t>(chunk, N - r0);
-        CompactNeighbors cn = compact_neighbors(nbr, N, r0, nr, N);
+        compact_neighbors(nbr, N, r0, nr, N, cn, remap);
         std::vector<float> local = gather_columns(feats_in, C, cn.globals);
 
         GraphRun gr(m);
@@ -379,10 +387,11 @@ struct CompactNbr {
     std::vector<int32_t> table;       // tap-major local indices, sentinel = globals.size()
     std::vector<int32_t> globals;     // local column -> source column in the full host table
 };
-CompactNbr compact_nbr(const std::vector<int32_t>& full, int full_n, int64_t r0, int nr, int sentinel) {
-    CompactNbr out;
+void compact_nbr(const std::vector<int32_t>& full, int full_n, int64_t r0, int nr, int sentinel,
+                 CompactNbr& out, FlatI32Map& remap) {
     out.table.resize((size_t)27 * nr);
-    FlatI32Map remap;
+    out.globals.clear();
+    remap.clear();
     remap.reserve((size_t)nr * 2 + 1);
     for (int t = 0; t < 27; ++t)
         for (int j = 0; j < nr; ++j) {
@@ -398,7 +407,6 @@ CompactNbr compact_nbr(const std::vector<int32_t>& full, int full_n, int64_t r0,
         }
     const int32_t ls = (int32_t)out.globals.size();
     for (int32_t& x : out.table) if (x < 0) x = ls;
-    return out;
 }
 std::vector<float> gather_cols(const float* full, int C, const std::vector<int32_t>& globals) {
     std::vector<float> local((size_t)C * (globals.size() + 1), 0.0f);
@@ -420,9 +428,11 @@ std::vector<float> submconv_streamed(const Model& m, const std::string& prefix, 
                                      const std::function<T*(ggml_context*, T*)>& post = nullptr) {
     std::vector<float> out((size_t)Co * N);
     const int64_t chunk = enc_chunk(4ll * std::max(Ci, Co) * 4, N);
+    CompactNbr cn;
+    FlatI32Map remap;
     for (int64_t r0 = 0; r0 < N; r0 += chunk) {
         const int nr = (int)std::min<int64_t>(chunk, N - r0);
-        CompactNbr cn = compact_nbr(nbr, N, r0, nr, N);
+        compact_nbr(nbr, N, r0, nr, N, cn, remap);
         std::vector<float> local = gather_cols(in, Ci, cn.globals);
         GraphRun gr(m);
         ggml_context* c = gr.c;
@@ -700,14 +710,15 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         std::vector<int32_t> globals;     // local column -> source column in the full host table
     };
     auto compact_neighbors = [](const std::vector<int32_t>& full, int full_n,
-                                int64_t r0, int nr, int sentinel) {
-        CompactNeighbors out;
+                                int64_t r0, int nr, int sentinel,
+                                CompactNeighbors& out, FlatI32Map& remap) {
         out.table.resize((size_t)27 * nr);
+        out.globals.clear();
         // A streamed graph must not upload the full [C,N] feature table just because its
         // neighbours are global indices. Compact the referenced columns for this output chunk
         // and remap the neighbour table to that compact table. With a 65k output chunk this
         // stays small even when the full post-subdivision stage has 10M+ voxels.
-        FlatI32Map remap;
+        remap.clear();
         remap.reserve((size_t)nr * 2 + 1);
         for (int t = 0; t < 27; ++t) {
             for (int j = 0; j < nr; ++j) {
@@ -727,7 +738,6 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         }
         const int32_t local_sentinel = (int32_t)out.globals.size();
         for (int32_t& x : out.table) if (x < 0) x = local_sentinel;
-        return out;
     };
     auto gather_columns = [](const std::vector<float>& full, int C,
                              const std::vector<int32_t>& globals) {
@@ -795,6 +805,8 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
     if (chunk > N) chunk = N;
 
     std::vector<float> hn((size_t)Cout * (M + 1), 0.0f);   // host table; column M is sentinel
+    CompactNeighbors cn;
+    FlatI32Map remap;
     for (int64_t r0 = 0; r0 < N; r0 += chunk) {
         const int64_t r1 = std::min<int64_t>(r0 + chunk, N);
         const int nr = (int)(r1 - r0);
@@ -802,7 +814,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         if (m1 == m0) continue;
         const int mc = m1 - m0;
 
-        CompactNeighbors cn = compact_neighbors(nbr, N, r0, nr, N);
+        compact_neighbors(nbr, N, r0, nr, N, cn, remap);
         std::vector<float> hnorm_local = gather_columns(hnorm, Cin, cn.globals);
         std::vector<int32_t> idx_local((size_t)mc);
         for (int j = 0; j < mc; ++j)
@@ -846,7 +858,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
     std::vector<float> outv((size_t)Cout * M);
     for (int64_t m0 = 0; m0 < M; m0 += chunk2) {
         const int nr2 = (int)std::min<int64_t>(chunk2, M - m0);
-        CompactNeighbors cn = compact_neighbors(nnbr, M, m0, nr2, M);
+        compact_neighbors(nnbr, M, m0, nr2, M, cn, remap);
         std::vector<float> hn_local = gather_columns(hn, Cout, cn.globals);
 
         GraphRun gr(m);
