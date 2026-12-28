@@ -103,8 +103,10 @@ bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& erro
         return false;
     }
     if (!std::isfinite(p.yaw_offset)) { error = "yaw-offset must be finite"; return false; }
-    if (!parse_front_axis(p.front_axis, bp.front)) {
-        error = "front-axis must be one of -y, +y, +x, -x, ref-z, ref-x (got '" + p.front_axis + "')";
+    if (!p.front_axis_explicit && p.family == ModelFamily::Pixal3D) {
+        bp.front = FrontAxis::PosZ;
+    } else if (!parse_front_axis(p.front_axis, bp.front)) {
+        error = "front-axis must be one of -y, +y, +x, -x, +z, ref-z, ref-x (got '" + p.front_axis + "')";
         return false;
     }
     bp.temperature = p.blend_temp;
@@ -128,9 +130,8 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
     }
     BlendParams bp;
     if (!blend_params_of(p, bp, error)) return false;
-    if (p.family == ModelFamily::Pixal3D && (v.size() > 1 || !p.refine_mesh.empty())) {
-        error = "--model pixal3d does not support multi-view conditioning (--view) or --refine-mesh yet;"
-                " use --model trellis, or pass a single image.";
+    if (p.family == ModelFamily::Pixal3D && !p.refine_mesh.empty()) {
+        error = "--model pixal3d does not support --refine-mesh; use --model trellis.";
         return false;
     }
     if ((p.family == ModelFamily::Direct3D || p.direct3d || !p.texture_mesh.empty()) &&
@@ -173,8 +174,9 @@ void print_usage(const char* argv0, bool server) {
         "                            trellis-cli --view f.png:0 --view r.png:90 --view b.png:180\n"
         "                                        --view l.png:270 -o out.glb\n"
         "      --blend-temp F      multi-view blend sharpness (softmax temperature, default 2.0)\n"
-        "      --front-axis NAME   where the object's front lies on the latent grid: -y (default,\n"
-        "                          TRELLIS canonical) | +y | +x | -x | ref-z | ref-x (the last two\n"
+        "      --front-axis NAME   where the object's front lies on the latent grid: -y (default for\n"
+        "                          trellis, TRELLIS canonical) | +y | +x | -x | +z (default for\n"
+        "                          pixal3d, Y-up camera on +z) | ref-z | ref-x (the last two\n"
         "                          reproduce ComfyUI-Trellis2's front_axis 'z' / 'x' exactly)\n"
         "      --yaw-offset DEG    added to every view's azimuth (default 0)\n"
         "      --mv-stages LIST    stages that blend views: ss,shape,tex | all | none (default all;\n"
@@ -336,8 +338,9 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   p.blend_temp = f; }
         else if (a == "--front-axis")           { const char* v = need(a.c_str()); if (!v) return false;
                                                   FrontAxis fa;
-                                                  if (!parse_front_axis(v, fa)) { fprintf(stderr, "[trellis] --front-axis must be one of -y, +y, +x, -x, ref-z, ref-x\n"); return false; }
-                                                  p.front_axis = v; }
+                                                  if (!parse_front_axis(v, fa)) { fprintf(stderr, "[trellis] --front-axis must be one of -y, +y, +x, -x, +z, ref-z, ref-x\n"); return false; }
+                                                  p.front_axis = v;
+                                                  p.front_axis_explicit = true; }
         else if (a == "--yaw-offset")           { const char* v = need(a.c_str()); if (!v) return false;
                                                   char* end = nullptr; const float f = std::strtof(v, &end);
                                                   if (end == v || *end || !std::isfinite(f)) { fprintf(stderr, "[trellis] --yaw-offset must be a number of degrees\n"); return false; }

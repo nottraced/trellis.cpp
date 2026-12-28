@@ -191,6 +191,60 @@ static void test_sampler_fake() {
         printf("T2d V=%d gs=%.1f: %d forwards (want %d = %d*%d + %d guided)\n", V, gs, fm.calls, want, s2.steps, V, guided);
         CHECK(fm.calls == want, "T2d: %d forwards, want %d", fm.calls, want);
     }
+
+    // Pixal3D SS (12 steps, gs=7.5, gi=[0.6,1.0], rescale_t=5.0) and Sprint3D Shape (1 step, gs=1.0)
+    // with per-view proj pointers (shared negative must receive proj == nullptr).
+    {
+        for (int V : {2, 4}) {
+            vector<float> proj_bufs[4];
+            for (int v = 0; v < V; ++v) proj_bufs[v].assign((size_t)N * 2, (float)(v + 1));
+            int calls = 0, neg_calls = 0;
+            bool proj_ok = true;
+            FlowFwd fwp = [&](const vector<float>& x, float ts, const FlowCond& c) {
+                ++calls;
+                if (c.cond == neg.data()) {
+                    ++neg_calls;
+                    if (c.proj != nullptr) proj_ok = false;
+                    return vector<float>(x.size(), 0.0f);
+                }
+                const float tag = c.proj ? c.proj[0] : -1.0f;
+                return vector<float>(x.size(), tag + ts / 1000.0f);
+            };
+            vector<float> w((size_t)V * N, 1.0f / V);
+            MultiViewCond mv; mv.neg = FlowCond(neg.data(), nullptr); mv.weights = w.data(); mv.n_tok = N;
+            for (int v = 0; v < V; ++v)
+                mv.cond.push_back(FlowCond(v % 2 ? c1.data() : c0.data(), proj_bufs[v].data()));
+
+            // SS: 12 steps, gs=7.5 -> 12*V + 10 guided negatives.
+            SamplerParams ss; ss.steps = 12; ss.guidance_strength = 7.5f; ss.guidance_rescale = 0.7f;
+            ss.gi0 = 0.6f; ss.gi1 = 1.0f; ss.rescale_t = 5.0f;
+            sample_flow_mv(fwp, x0, mv, ss);
+            const int want_ss = 12 * V + 10;
+            CHECK(calls == want_ss && neg_calls == 10 && proj_ok,
+                  "Pixal3D SS V=%d: calls=%d (want %d) neg=%d proj_ok=%d", V, calls, want_ss, neg_calls, proj_ok);
+
+            // Sprint3D Shape: 1 step, gs=1.0 -> V forwards, 0 negatives, exact weighted Euler step.
+            calls = 0; neg_calls = 0; proj_ok = true;
+            for (int v = 0; v < V; ++v)
+                for (int n = 0; n < N; ++n)
+                    w[(size_t)v * N + n] = (float)(v == (n % V));
+            SamplerParams sh; sh.steps = 1; sh.guidance_strength = 1.0f; sh.guidance_rescale = 0.5f;
+            sh.gi0 = 0.6f; sh.gi1 = 1.0f; sh.rescale_t = 3.0f;
+            const vector<float> out = sample_flow_mv(fwp, x0, mv, sh);
+            CHECK(calls == V && neg_calls == 0 && proj_ok,
+                  "Sprint3D Shape V=%d: calls=%d (want %d) neg=%d proj_ok=%d", V, calls, V, neg_calls, proj_ok);
+            for (int n = 0; n < N; ++n) {
+                const float exp_v = (float)((n % V) + 1) + 1.0f; // tag + t(=1.0)
+                for (int c = 0; c < C; ++c) {
+                    const size_t k = (size_t)n * C + c;
+                    CHECK(std::fabs(out[k] - (x0[k] - exp_v)) < 1e-5f,
+                          "Sprint3D Shape blend mismatch at tok=%d ch=%d", n, c);
+                }
+            }
+        }
+        printf("T2e Pixal3D SS (12-step CFG) & Sprint3D Shape (1-step gs=1) proj+count: %s\n",
+               g_fail ? "see failures" : "OK");
+    }
 }
 
 static void test_flow_schedules() {
@@ -415,8 +469,26 @@ static void test_cli() {
         for (int i = 0; i < kMaxViews; ++i) { a.push_back("--view"); a.push_back("b.png:" + std::to_string(i * 30)); }
         CHECK(parse(a, p) && !resolve_views(p, vs, err), "13 views rejected");
     }
-    CHECK(parse({ "a.png", "--model", "pixal3d", "--view", "b.png:180" }, p) && !resolve_views(p, vs, err),
-          "pixal3d multi-view rejected");
+    CHECK(parse({ "a.png", "--model", "pixal3d", "--view", "b.png:180" }, p) && resolve_views(p, vs, err),
+          "pixal3d multi-view accepted");
+    CHECK(vs.size() == 2 && vs[0].az_deg == 0 && vs[1].az_deg == 180, "pixal3d resolved views");
+    {
+        BlendParams pbp;
+        CHECK(blend_params_of(p, pbp, err) && pbp.front == FrontAxis::PosZ && !pbp.ref_norm(),
+              "pixal3d default front-axis is +z (got %s)", front_axis_name(pbp.front));
+        CHECK(parse({ "a.png", "--model", "pixal3d", "--view", "b.png:180", "--front-axis", "-y" }, p) &&
+              blend_params_of(p, pbp, err) && pbp.front == FrontAxis::NegY,
+              "pixal3d explicit front-axis honored");
+        CHECK(parse({ "a.png", "--model", "trellis", "--view", "b.png:180" }, p) &&
+              blend_params_of(p, pbp, err) && pbp.front == FrontAxis::NegY,
+              "trellis default front-axis remains -y");
+        CHECK(parse({ "a.png", "--model", "pixal3d", "--refine-mesh", "m.glb" }, p) && !resolve_views(p, vs, err),
+              "pixal3d refine-mesh still rejected");
+        CHECK(parse({ "a.png", "--model", "direct3d", "--view", "b.png:180" }, p) && !resolve_views(p, vs, err),
+              "direct3d multi-view still rejected");
+        CHECK(parse({ "a.png", "--texture-mesh", "m.glb", "--view", "b.png:180" }, p) && !resolve_views(p, vs, err),
+              "texture-mesh multi-view still rejected");
+    }
     CHECK(parse({ "a.png", "--model", "pixal3d" }, p) && resolve_views(p, vs, err), "pixal3d single ok");
     unsigned st = 0;
     CHECK(parse_mv_stages("all", st, err) && st == 7u, "all");
@@ -429,6 +501,54 @@ static void test_cli() {
     CHECK(d0[0] == 0 && d0[1] == -1 && d0[2] == 0, "front dir %g %g %g", d0[0], d0[1], d0[2]);
     CHECK(d90[0] == 1 && d90[1] == 0 && d90[2] == 0, "right dir %g %g %g", d90[0], d90[1], d90[2]);
     CHECK(dt[0] == 0 && dt[1] == 0 && dt[2] == 1, "top dir %g %g %g", dt[0], dt[1], dt[2]);
+
+    // Pixal3D Y-up (+z) blend weights: front(+Z)->0, right(+X)->90, back(-Z)->180, left(-X)->270, top(+Y)->el+90, bot(-Y)->el-90.
+    {
+        BlendParams pbp;
+        CHECK(parse_front_axis("+z", pbp.front) && !pbp.ref_norm(), "parse +z");
+        auto pd0 = view_dir_grid(0, 0, pbp), pd90 = view_dir_grid(90, 0, pbp),
+             pd180 = view_dir_grid(180, 0, pbp), pd270 = view_dir_grid(270, 0, pbp),
+             pdt = view_dir_grid(0, 90, pbp), pdb = view_dir_grid(0, -90, pbp);
+        CHECK(pd0[0] == 0 && pd0[1] == 0 && pd0[2] == 1, "pixal3d front dir");
+        CHECK(pd90[0] == 1 && pd90[1] == 0 && pd90[2] == 0, "pixal3d right dir");
+        CHECK(pd180[0] == 0 && pd180[1] == 0 && pd180[2] == -1, "pixal3d back dir");
+        CHECK(pd270[0] == -1 && pd270[1] == 0 && pd270[2] == 0, "pixal3d left dir");
+        CHECK(pdt[0] == 0 && pdt[1] == 1 && pdt[2] == 0, "pixal3d top dir");
+        CHECK(pdb[0] == 0 && pdb[1] == -1 && pdb[2] == 0, "pixal3d bottom dir");
+
+        const vector<ViewSpec> six = {
+            {"", 0, 0}, {"", 90, 0}, {"", 180, 0}, {"", 270, 0}, {"", 0, 90}, {"", 0, -90}
+        };
+        const vector<std::array<int,3>> landmarks = {
+            { 16, 16, 31 }, // +Z front  -> prefers view 0 (az=0)
+            { 31, 16, 16 }, // +X right  -> prefers view 1 (az=90)
+            { 16, 16,  0 }, // -Z back   -> prefers view 2 (az=180)
+            {  0, 16, 16 }, // -X left   -> prefers view 3 (az=270)
+            { 16, 31, 16 }, // +Y top    -> prefers view 4 (el=+90)
+            { 16,  0, 16 }, // -Y bottom -> prefers view 5 (el=-90)
+        };
+        const vector<float> ws = view_weights_sparse(landmarks, 32, six, pbp);
+        for (size_t n = 0; n < landmarks.size(); ++n) {
+            float sum = 0.0f, best = -1.0f;
+            int best_v = -1;
+            for (int v = 0; v < 6; ++v) {
+                const float wv = ws[(size_t)v * landmarks.size() + n];
+                sum += wv;
+                if (wv > best) { best = wv; best_v = v; }
+            }
+            CHECK(std::fabs(sum - 1.0f) < 1e-6f, "pixal3d sparse weights sum %g != 1", sum);
+            CHECK(best_v == (int)n, "pixal3d landmark %zu preferred view %d (want %zu)", n, best_v, n);
+        }
+        // Dense 16^3 weights sum to 1 everywhere and single-view gives all 1.
+        const vector<float> wd = view_weights_dense(16, six, pbp);
+        for (size_t n = 0; n < 4096; ++n) {
+            float sum = 0.0f;
+            for (int v = 0; v < 6; ++v) sum += wd[(size_t)v * 4096 + n];
+            CHECK(std::fabs(sum - 1.0f) < 1e-5f, "pixal3d dense sum %g", sum);
+        }
+        const vector<float> wd1 = view_weights_dense(16, { {"", 45, 30} }, pbp);
+        for (float x : wd1) CHECK(x == 1.0f, "pixal3d V=1 weight != 1");
+    }
     printf("CLI parse / resolve_views / directions: %s\n", g_fail ? "see failures" : "OK");
 }
 

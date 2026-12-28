@@ -41,24 +41,74 @@ CameraParams pixal3d_camera(float camera_angle_x, float mesh_scale,
     return cam;
 }
 
+CameraParams pixal3d_camera_view(const CameraParams& base, float az_deg, float el_deg,
+                                 float yaw_offset) {
+    if (!std::isfinite(base.camera_angle_x) || base.camera_angle_x <= 0 ||
+        base.camera_angle_x >= 3.14159265358979323846 ||
+        !std::isfinite(base.distance) || base.distance <= 0 ||
+        !std::isfinite(base.mesh_scale) || base.mesh_scale <= 0)
+        throw std::invalid_argument("pixal3d: invalid base camera parameters");
+    if (!std::isfinite(az_deg) || !std::isfinite(el_deg) || !std::isfinite(yaw_offset) ||
+        el_deg < -90.0f || el_deg > 90.0f)
+        throw std::invalid_argument("pixal3d: invalid view angles");
+    CameraParams cam;
+    cam.camera_angle_x = base.camera_angle_x;
+    cam.distance       = base.distance;
+    cam.mesh_scale     = base.mesh_scale;
+    const double az_total = (double)az_deg + (double)yaw_offset;
+    if (az_total == 0.0 && (double)el_deg == 0.0) return cam;   // rotated = false (bit-exact frontal)
+
+    constexpr double kPi = 3.14159265358979323846;
+    const double th = az_total * kPi / 180.0;
+    const double ph = (double)el_deg * kPi / 180.0;
+    const double ct = std::cos(th), st = std::sin(th);
+    const double cp = std::cos(ph), sp = std::sin(ph);
+    auto snap = [](double v) -> float { return std::fabs(v) < 1e-9 ? 0.0f : (float)v; };
+    // R_view = R_y(th) * R_x(-ph) in Y-up viewer coords (X right, Y up, Z toward front camera).
+    // Right (+X_cam), Up (+Y_cam), Back (+Z_cam = direction from origin toward camera).
+    // Closed form stays smooth and orthonormal at the poles (el = +-90).
+    cam.right   = { snap(ct),      0.0f,     snap(-st) };
+    cam.up      = { snap(-sp*st),  snap(cp), snap(-sp*ct) };
+    cam.back    = { snap(cp*st),   snap(sp), snap(cp*ct) };
+    cam.rotated = true;
+    return cam;
+}
+
+void pixal3d_project_point(float gx, float gy, float gz, const CameraParams& cam,
+                           int image_resolution, float& px, float& py, float& depth) {
+    // ProjGrid rotates the grid into Blender axes with [[1,0,0],[0,0,-1],[0,1,0]] and halves it
+    // by mesh_scale; the frontal view matrix then reduces the world->camera transform to
+    // x_cam = wx, y_cam = wz, z_cam = -wy - distance.
+    const float s = 1.0f / (2.0f * cam.mesh_scale);
+    float x_cam, y_cam;
+    if (!cam.rotated) {
+        const float wx = gx * s, wy = -gz * s, wz = gy * s;
+        x_cam = wx;
+        y_cam = wz;
+        depth = wy + cam.distance;
+    } else {
+        const float px_w = gx * s, py_w = gy * s, pz_w = gz * s;
+        x_cam = cam.right[0] * px_w + cam.right[1] * py_w + cam.right[2] * pz_w;
+        y_cam = cam.up[0]    * px_w + cam.up[1]    * py_w + cam.up[2]    * pz_w;
+        const float z_dot = cam.back[0] * px_w + cam.back[1] * py_w + cam.back[2] * pz_w;
+        depth = cam.distance - z_dot;
+    }
+    const float f_px  = focal_pixels(cam.camera_angle_x, image_resolution);
+    const float inv   = 1.0f / (depth + 1e-8f);
+    px = f_px * x_cam * inv + (float)image_resolution * 0.5f;
+    py = -f_px * y_cam * inv + (float)image_resolution * 0.5f;   // image y grows downward
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(depth))
+        throw std::invalid_argument("pixal3d: camera projects a cell to non-finite coordinates");
+}
+
 void pixal3d_project_cell(int R, int cx, int cy, int cz, const CameraParams& cam,
                           int image_resolution, float& px, float& py) {
     const float den = R > 1 ? (float)(R - 1) : 1.0f;
     const float gx = -1.0f + 2.0f * (float)cx / den;
     const float gy = -1.0f + 2.0f * (float)cy / den;
     const float gz = -1.0f + 2.0f * (float)cz / den;
-    // ProjGrid rotates the grid into Blender axes with [[1,0,0],[0,0,-1],[0,1,0]] and halves it
-    // by mesh_scale; the frontal view matrix then reduces the world->camera transform to
-    // x_cam = wx, y_cam = wz, z_cam = -wy - distance.
-    const float s = 1.0f / (2.0f * cam.mesh_scale);
-    const float wx = gx * s, wy = -gz * s, wz = gy * s;
-    const float depth = wy + cam.distance;
-    const float f_px  = focal_pixels(cam.camera_angle_x, image_resolution);
-    const float inv   = 1.0f / (depth + 1e-8f);
-    px = f_px * wx * inv + (float)image_resolution * 0.5f;
-    py = -f_px * wz * inv + (float)image_resolution * 0.5f;   // image y grows downward
-    if (!std::isfinite(px) || !std::isfinite(py))
-        throw std::invalid_argument("pixal3d: camera projects a cell to non-finite coordinates");
+    float depth = 0.0f;
+    pixal3d_project_point(gx, gy, gz, cam, image_resolution, px, py, depth);
 }
 
 // Bilinear sample of a channel-major [C, Hf*Wf] map at a pixel position expressed in the

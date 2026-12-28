@@ -56,6 +56,7 @@ maps viewer `(X, Y, Z)` to grid `(X, −Z, Y)`:
 | `+y` | −X | Z | Y | object generated facing away |
 | `+x` | Z | X | Y | front on grid +x |
 | `-x` | −Z | −X | Y | front on grid −x |
+| `+z` | X | Y | Z | Pixal3D Y-up canonical: front on grid +z, y up (default for `--model pixal3d`) |
 | `ref-z` | Z | −Y | X | reference `front_axis='z'` (front = +c[0], right = +c[2]) |
 | `ref-x` | X | Y | Z | reference `front_axis='x'` (front = +c[2], right = +c[0]) |
 
@@ -80,6 +81,80 @@ shape_flow_1024 64, tex_flow_512 32, **tex_flow_1024 64**.
 - Cascade LR bug: the reference builds the LR sampler with the HR model's resolution (64),
   so LR coords span p ∈ [−1, 0). Reproduce it with `TRELLIS_MV_REF_LRBUG=1`.
 - Unknown view names score −10. Not reachable here: every view has a direction.
+
+## Pixal3D & Sprint3D Hybrid (`--model pixal3d --view ...`)
+
+Multi-view conditioning also supports `--model pixal3d` (including **Sprint3D Hybrid**:
+Pixal3D SS flow at 12 steps + Sprint3D Shape flow at 1 step with `--gsh 1.0`). `--refine-mesh`,
+`--model direct3d`, and `--texture-mesh` remain single-view only.
+
+Unlike TRELLIS.2 (Z-up, front on −y), Pixal3D's projection grid is **Y-up with the front
+camera on +z** — identical to the viewer / glTF frame (`X` right, `Y` up, `Z` toward the front
+camera). `pixal3d_to_trellis_frame()` converts `(x, y, z) -> (x, -z, y)` only on final mesh
+vertices after all voxel-grid stages complete.
+
+1. **Default blend front-axis (`+z`).** When `--front-axis` is not explicitly set,
+   `blend_params_of()` selects `+z` (`FrontAxis::PosZ`) for `--model pixal3d` so blend weights
+   use `p = (c + 0.5) / G * 2 - 1` and `d_i^grid = d_i^viewer = (cos φ sin θ, sin φ, cos φ cos θ)`:
+   - front (`az=0`) prefers `+Z`
+   - right (`az=90`, viewer `+X`) prefers `+X`
+   - back (`az=180`) prefers `−Z`
+   - left (`az=270`, viewer `−X`) prefers `−X`
+   - top (`el=+90`) prefers `+Y`, bottom (`el=−90`) prefers `−Y`
+   TRELLIS.2's default remains `-y`, and passing `--front-axis` explicitly overrides either family.
+
+2. **Per-view orbit camera rotation (`pixal3d_camera_view`).** For each view `i` with
+   `θ = (az + yaw_offset) · π/180` and `φ = el · π/180`, the orthonormal camera basis in
+   Pixal3D's Y-up frame is `R_view = R_y(θ) · R_x(−φ)`:
+   ```
+   right = ( cos θ,          0,      -sin θ )
+   up    = (-sin φ sin θ,  cos φ,  -sin φ cos θ )
+   back  = ( cos φ sin θ,  sin φ,   cos φ cos θ )   (direction from origin toward camera)
+   ```
+   This closed form is orthonormal and singularity-free at the poles (`el = ±90`), and maps to
+   the exact Blender Z-up orbit `transform_matrix` convention of `TencentARC/Pixal3D`
+   (`assets/mv_images/example/transforms.json`) under `(x, y, z)_viewer -> (x, -z, y)_blender`.
+   A scaled grid point `p = g / (2 · mesh_scale)` transforms to camera space via:
+   ```
+   x_cam = right · p
+   y_cam = up · p
+   depth = distance - back · p      (positive in front of camera)
+   px    = f_px * x_cam / (depth + 1e-8) + res / 2
+   py    = -f_px * y_cam / (depth + 1e-8) + res / 2
+   ```
+   Note on view ordering: ComfyUI's `Pixal3DMultiViewConditioning` passes `(front, left, back, right)`;
+   with `trellis-cli`, always label angles explicitly (`front.png:0`, `right.png:90`,
+   `back.png:180`, `left.png:270`).
+
+3. **Conditioning & memory.** Each view cutout is preprocessed and encoded with DINOv3 once.
+   Cross-attention reads each view's 5 global tokens (cls + registers), while `build_proj_mv()`
+   projects voxels through that view's rotated camera into that view's DINOv3 patch map (and
+   NAF-upsampled map when `proj_in_channels == 2048` and `--no-naf` is not set). NAF is loaded
+   once per stage and freed before `DitRunner` allocates the flow graph. Cutouts for views `1..`
+   are retained only when NAF is active, and float `[0, 1]` guides are materialized one view at
+   a time and freed immediately. A single `DitRunner` serves all views, uploading each view's
+   `proj` tensor (or zeroing `gproj_` for the shared negative branch).
+
+4. **Single-view regression & sampler cost.** With `V = 1`, `pixal3d_camera_view` is not called
+   (`cam.rotated == false`), leaving projection math, cross-attention, and sampler execution
+   bit-identical to single-view. With `V > 1`:
+   - Pixal3D SS (12 steps, `gs = 7.5`, `gi = [0.6, 1.0]`, `rescale_t = 5.0`): `12·V + 10` forwards
+     (34 at `V = 2`, 58 at `V = 4`).
+   - Sprint3D Shape (1 step, `gs = 1.0`): `V` forwards (no negative branch; all views run once
+     and blend by spatial weights `w_i`).
+   - Use `--mv-stages ss`, `--mv-stages shape`, or `--mv-stages ss,shape` to select blended stages.
+
+Example (4-view Sprint3D Hybrid 512):
+
+```bash
+trellis-cli --model pixal3d --models models_sprint3d_shape --res 512 \
+  --view front.png:0 --view right.png:90 --view back.png:180 --view left.png:270 \
+  --ss-steps 12 --gss 7.5 --shape-steps 1 --gsh 1.0 --mv-stages ss,shape \
+  --fov 49.13 -o out_hybrid_mv.glb
+```
+
+Note: this uses zero-shot multi-view velocity blending over the single-view-trained Pixal3D /
+Sprint3D checkpoints (same paradigm as TRELLIS.2 `--view`), not separate `_mv` weights.
 
 ## Tests
 

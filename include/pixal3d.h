@@ -20,6 +20,12 @@ struct CameraParams {
     float camera_angle_x = 0.8575560450553894f;   // horizontal FOV in radians
     float distance       = 2.0f;                  // camera distance along the frontal axis
     float mesh_scale     = 1.0f;
+    // Orthonormal camera basis (right, up, back) in Pixal3D's Y-up grid/viewer frame
+    // (X right, Y up, Z toward the front camera). Default is the frontal camera looking down -Z.
+    std::array<float, 3> right   = { 1.0f, 0.0f, 0.0f };
+    std::array<float, 3> up      = { 0.0f, 1.0f, 0.0f };
+    std::array<float, 3> back    = { 0.0f, 0.0f, 1.0f };
+    bool                 rotated = false;
 };
 
 // The reference derives `distance` in closed form from the FOV by requiring the grid corner at
@@ -27,6 +33,20 @@ struct CameraParams {
 // free parameter — upstream estimates it with MoGe-2, we take it from --fov.
 CameraParams pixal3d_camera(float camera_angle_x, float mesh_scale = 1.0f,
                             int image_resolution = 512, int extend_pixel = 0);
+
+// Return an orbit camera sharing `base`'s intrinsics (FOV, distance, mesh_scale) positioned at
+// spherical angles (az_deg + yaw_offset, el_deg) in multiview.h's viewer convention:
+// az=0 front (+Z), az=90 right (+X), az=180 back (-Z), az=270 left (-X), el=+90 top (+Y),
+// el=-90 bottom (-Y). Basis is R_y(az + yaw_offset) * R_x(-el) in Y-up coordinates, equivalent
+// to Blender Z-up orbit matrices (TencentARC/Pixal3D transforms.json). When az_deg + yaw_offset
+// == 0 and el_deg == 0, returns `base` unchanged (rotated = false).
+CameraParams pixal3d_camera_view(const CameraParams& base, float az_deg, float el_deg,
+                                 float yaw_offset = 0.0f);
+
+// Project a point expressed in normalized grid coordinates [-1, 1]^3 into pixel coordinates
+// (px, py) and positive-in-front camera depth in an `image_resolution`-sized frame.
+void pixal3d_project_point(float gx, float gy, float gz, const CameraParams& cam,
+                           int image_resolution, float& px, float& py, float& depth);
 
 // Project the centre of one grid cell of an R^3 grid to (x, y) pixel coordinates in an
 // `image_resolution`-sized frame. Cells are indexed as the DiT tokenizes a dense grid: value

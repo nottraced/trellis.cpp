@@ -313,5 +313,7 @@ Mismatched weights fail fast rather than producing garbage:
 - **NAF's pre-downsample branch is not implemented.** It only triggers when the guide
   exceeds 4× the NAF target, which no Pixal3D stage does; the code refuses rather than
   diverging if a stage ever would.
-- **Multi-view conditioning is out of scope.** Pixal3D trains with `num_views: 2` but
-  the released inference pipeline is single-view, and so is this.
+- **Multi-view conditioning (`--view`).** Supported via zero-shot per-view orbit camera
+  projection and Y-up (`+z`) velocity blending over the single-view weights (see
+  [`docs/spec/30-multiview.md`](../spec/30-multiview.md)); separate `_mv` checkpoints are
+  not yet supported.

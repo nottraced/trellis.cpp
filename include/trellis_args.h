@@ -140,7 +140,8 @@ struct TrellisParams {
     std::vector<ViewSpec> views;  // --view PATH[:AZ[:EL]] (repeatable). `image` (positional or
                                   //   --image) is the front view and comes first.
     float       blend_temp = 2.0f;   // --blend-temp: softmax temperature of the per-token blend
-    std::string front_axis = "-y";   // --front-axis -y|+y|+x|-x|ref-z|ref-x
+    std::string front_axis = "-y";   // --front-axis -y|+y|+x|-x|+z|ref-z|ref-x (pixal3d defaults to +z when unset)
+    bool        front_axis_explicit = false;
     float       yaw_offset = 0.0f;   // --yaw-offset DEG, added to every view's azimuth
     unsigned    mv_stages  = 7;      // --mv-stages ss,shape,tex (bit0 ss, bit1 shape, bit2 tex)
 
