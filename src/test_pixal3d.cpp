@@ -421,6 +421,92 @@ int main() {
         }
     }
 
+    // ---------------------------------------------------------------- Shape MV HR cascade (512->1024/1536)
+    {
+        constexpr size_t HR_TOKS = 5 + 64 * 64;   // 5 global + 64x64 patch grid for S=1024
+        std::vector<std::vector<float>> feats_hr(4, std::vector<float>(HR_TOKS * 1024));
+        for (int v = 0; v < 4; ++v)
+            for (size_t i = 0; i < feats_hr[v].size(); ++i)
+                feats_hr[v][i] = (float)(v + 1) * 0.125f + (float)((i / 1024) % 131) * 0.005f + (float)(i % 1024) * 5e-5f;
+
+        for (int grid_res : {64, 96}) {
+            const int hi = grid_res - 1;
+            const std::vector<std::array<int,3>> coords = {
+                { grid_res / 2, grid_res / 2, grid_res / 2 }, // center
+                {  0,  0,  0 },                               // corner
+                { hi, hi, hi },                               // out-of-frame on rotated views (border clamped)
+                { grid_res / 4, (3 * grid_res) / 4, grid_res / 8 },
+            };
+            std::vector<trellis::Pixal3DView> views;
+            std::vector<trellis::ProjCond> per_view;
+            const float azs[4] = { 0.0f, 90.0f, 180.0f, 270.0f };
+            for (int v = 0; v < 4; ++v) {
+                const auto vc = trellis::pixal3d_camera_view(cam, azs[v], 0.0f);
+                views.push_back({ feats_hr[v], vc, nullptr });
+                per_view.push_back(trellis::pixal3d_proj_cond(feats_hr[v], 1024, grid_res, 2048, vc, &coords, nullptr, nullptr, 512));
+            }
+
+            // Single-view identity at S=1024, proj_ch=2048, naf_out=512.
+            const auto single = trellis::pixal3d_proj_multiview({ views[0] }, 1024, grid_res, 2048, &coords, nullptr, 512);
+            if (single.proj_ch != 2048 || single.n_global != 5 ||
+                single.global != per_view[0].global || single.proj != per_view[0].proj) {
+                printf("  FAIL: Shape MV HR grid=%d single-view identity\n", grid_res);
+                ++bad;
+            }
+
+            // 4-view arithmetic mean (LR half, HR half, global CLS+4reg, border clamp included).
+            const auto mv = trellis::pixal3d_proj_multiview(views, 1024, grid_res, 2048, &coords, nullptr, 512);
+            if (mv.proj_ch != 2048 || mv.global.size() != 5 * 1024 || mv.proj.size() != coords.size() * 2048) {
+                printf("  FAIL: Shape MV HR grid=%d output dimensions\n", grid_res);
+                ++bad;
+            } else {
+                for (size_t i = 0; i < mv.global.size(); ++i) {
+                    float s = 0.0f;
+                    for (int v = 0; v < 4; ++v) s += per_view[v].global[i];
+                    if (std::fabs(mv.global[i] - s / 4.0f) > 1e-6f) {
+                        printf("  FAIL: Shape MV HR grid=%d global mean mismatch at %zu\n", grid_res, i);
+                        ++bad; break;
+                    }
+                }
+                for (size_t i = 0; i < mv.proj.size(); ++i) {
+                    float s = 0.0f;
+                    for (int v = 0; v < 4; ++v) s += per_view[v].proj[i];
+                    if (std::fabs(mv.proj[i] - s / 4.0f) > 1e-6f) {
+                        printf("  FAIL: Shape MV HR grid=%d proj mean mismatch at %zu\n", grid_res, i);
+                        ++bad; break;
+                    }
+                }
+            }
+
+            // Scale invariance between S=512 and S=1024 on rotated camera for grid_res 64/96.
+            const auto vc90 = trellis::pixal3d_camera_view(cam, 90.0f, 15.0f);
+            for (const auto& c : coords) {
+                float x5 = 0.0f, y5 = 0.0f, x10 = 0.0f, y10 = 0.0f;
+                trellis::pixal3d_project_cell(grid_res, c[0], c[1], c[2], vc90,  512, x5,  y5);
+                trellis::pixal3d_project_cell(grid_res, c[0], c[1], c[2], vc90, 1024, x10, y10);
+                if (std::fabs((x10 - 512.0f) - 2.0f * (x5 - 256.0f)) > 2e-3f ||
+                    std::fabs((y10 - 512.0f) - 2.0f * (y5 - 256.0f)) > 2e-3f) {
+                    printf("  FAIL: Shape MV HR grid=%d rotated scale invariance\n", grid_res);
+                    ++bad; break;
+                }
+            }
+        }
+
+        // Token-count mismatch rejection: S=512 DINO stream passed with S=1024.
+        bool rejected = false;
+        try {
+            std::vector<float> short_dino((5 + 32 * 32) * 1024, 0.0f);
+            const std::vector<std::array<int,3>> c1 = { { 32, 32, 32 } };
+            (void)trellis::pixal3d_proj_multiview({ { short_dino, cam, nullptr } }, 1024, 64, 2048, &c1, nullptr, 512);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            printf("  FAIL: Shape MV HR must reject S=512 DINO token count when S=1024\n");
+            ++bad;
+        }
+    }
+
     // ---------------------------------------------------------------- CLI parsing for Shape MV, floor slabs, ss64 dump
     {
         auto parse = [](std::initializer_list<const char*> args, trellis::TrellisParams& out) {
@@ -465,6 +551,25 @@ int main() {
                 trellis::resolve_views(q, vs, err)) {
                 printf("  FAIL: Pixal3D should reject --mv-stages %s\n", bad_stage);
                 ++bad;
+            }
+        }
+        // HR cascade CLI parsing (1024 and 1536, ss,shape and shape).
+        for (int res : {1024, 1536}) {
+            const std::string rs = std::to_string(res);
+            for (const char* st : {"ss,shape", "shape"}) {
+                trellis::TrellisParams q;
+                std::vector<trellis::ViewSpec> vs;
+                std::string err;
+                if (!parse({"trellis-cli", "f.png", "o.glb", "--model", "pixal3d",
+                            "--view", "r.png:90", "--mv-stages", st,
+                            "--res", rs.c_str(), "--no-texture"}, q) ||
+                    !trellis::resolve_views(q, vs, err) ||
+                    !q.res_explicit || !q.cascade || q.hr_res != res || q.texture ||
+                    q.mv_stages != (std::string(st) == "shape" ? 2u : 3u)) {
+                    printf("  FAIL: HR cascade CLI parse failed for --mv-stages %s --res %d (%s)\n",
+                           st, res, err.c_str());
+                    ++bad;
+                }
             }
         }
         trellis::TrellisParams def;

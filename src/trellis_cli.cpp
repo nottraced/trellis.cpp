@@ -1207,6 +1207,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     const std::string ss_path = M + (pix_mv_ss ? "/pixal3d_ss_flow_mv.gguf" :
                                      pix ? "/pixal3d_ss_flow.gguf" : "/ss_flow.gguf");
     const std::string shape_mv_path = M + "/pixal3d_shape_flow_512_mv.gguf";
+    const std::string shape_hr_mv_path = M + "/pixal3d_shape_flow_1024_mv.gguf";
     // Only TRELLIS.2 blends velocities. Pixal3D fuses per-view features once before sampling.
     auto mv_on = [&](unsigned bit) { return !pix && V > 1 && (cfg.mv_stages & bit) != 0; };
     if (pix_mv) {
@@ -1214,17 +1215,23 @@ int trellis_run(const trellis::TrellisParams& settings) {
             fprintf(stderr, "[trellis] Pixal3D multi-view SS requires a readable %s\n", ss_path.c_str());
             return 1;
         }
+        if (!cfg.res_explicit) cfg.set_res(512);
         if (pix_mv_shape && !cfg.ss_only) {
-            if (cfg.res_explicit && cfg.cascade) {
-                fprintf(stderr, "[trellis] Pixal3D multi-view shape currently supports --res 512 only\n");
-                return 1;
-            }
             if (!cfg.bg_only && !std::ifstream(shape_mv_path, std::ios::binary)) {
                 fprintf(stderr, "[trellis] Pixal3D multi-view shape requires a readable %s\n", shape_mv_path.c_str());
                 return 1;
             }
+            if (cfg.cascade && !cfg.bg_only && !std::ifstream(shape_hr_mv_path, std::ios::binary)) {
+                fprintf(stderr, "[trellis] Pixal3D multi-view shape cascade requires a readable %s\n",
+                        shape_hr_mv_path.c_str());
+                return 1;
+            }
+            if (cfg.cascade && cfg.texture && !cfg.bg_only &&
+                !std::ifstream(M + "/pixal3d_tex_flow_1024.gguf", std::ios::binary)) {
+                fprintf(stderr, "[trellis] [warn] %s/pixal3d_tex_flow_1024.gguf not found -- "
+                                "Pixal3D Shape MV cascade will write geometry only\n", M.c_str());
+            }
         }
-        if (!cfg.res_explicit) cfg.set_res(512);
         if (pix_mv_ss && !pix_mv_shape && !cfg.cascade) {
             if (!cfg.shape_steps) cfg.shape_steps = 1;
             if (!cfg.gsh_explicit) cfg.gsh = 1.0f;
@@ -1233,9 +1240,12 @@ int trellis_run(const trellis::TrellisParams& settings) {
             if (pix_mv_ss) printf("[mv] Pixal3D SS-only averages %d views\n", V);
             else           printf("[mv] Pixal3D SS-only uses view 0\n");
         } else if (pix_mv_shape) {
-            printf("[mv] Pixal3D %s averages %d views, shape 512 averages %d views (steps=%d, gsh=%.2f)\n",
-                   load_ss64 ? "SS(loaded)" : (pix_mv_ss ? "SS" : "SS(view 0)"), V, V,
-                   trellis::stage_steps(cfg.shape_steps, cfg.steps), cfg.gsh);
+            const std::string label = cfg.cascade ? "512->" + std::to_string(cfg.hr_res) : "512";
+            if (load_ss64) printf("[mv] Pixal3D SS loaded, ");
+            else if (pix_mv_ss) printf("[mv] Pixal3D SS averages %d views, ", V);
+            else printf("[mv] Pixal3D SS uses view 0, ");
+            printf("shape %s averages %d views (steps=%d, gsh=%.2f)\n",
+                   label.c_str(), V, trellis::stage_steps(cfg.shape_steps, cfg.steps), cfg.gsh);
         } else if (load_ss64) {
             printf("[mv] Pixal3D SS(loaded), shape and texture use view 0\n");
         } else {
@@ -1373,7 +1383,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // mode, the threshold matte is the last resort. Model has no destructor: every exit path
     // below frees it (a leaked load used to cost the next retry its memory).
     struct ViewMask { std::vector<unsigned char> alpha; int sz = 0; };
-    struct ViewData { std::vector<unsigned char> cutout; int cut_sz = 0; vector<float> dino, dino1024, guide; };
+    struct ViewData { std::vector<unsigned char> cutout; int cut_sz = 0; vector<float> dino, dino1024, guide, guide1024; };
     std::vector<ViewData> vd(V);
     std::vector<ViewMask> mv_masks;
     const bool bg_on_cpu = backend_is_htp(requested_backend);
@@ -1471,14 +1481,18 @@ int trellis_run(const trellis::TrellisParams& settings) {
     }
 
     // Raw [0,1] guides for NAF. The DINOv3 branch wants the ImageNet-normalized tensor; NAF's
-    // image encoder wants the unnormalized one, so both are kept. Shape MV needs one guide per view.
+    // image encoder wants the unnormalized one, so both are kept. Shape MV needs one guide per view
+    // at every active stage (512 for LR, 1024 for HR cascade).
     vector<float> guide, guide1024;
     if (pix && cfg.naf && !cfg.ss_only) {
         const int n_guides = pix_mv_shape ? V : 1;
-        for (int v = 0; v < n_guides; ++v)
+        for (int v = 0; v < n_guides; ++v) {
             vd[v].guide = trellis::cutout_to_chw01(vd[v].cutout, vd[v].cut_sz, 512);
+            if (cascade)
+                vd[v].guide1024 = trellis::cutout_to_chw01(vd[v].cutout, vd[v].cut_sz, 1024);
+        }
         guide = vd[0].guide;
-        if (cascade) guide1024 = trellis::cutout_to_chw01(vd[0].cutout, vd[0].cut_sz, 1024);
+        if (cascade) guide1024 = vd[0].guide1024;
     }
     if (pix && cfg.drop_floor_slabs && V > 1 && !cfg.ss_only) {
         mv_masks.resize(V);
@@ -1505,7 +1519,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
           for (int v = 0; v < n_dino_views; ++v) {
               { vector<float> chw = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 512, reference);
                 vd[v].dino = trellis::dinov3_encode(m, chw, 512); }
-              if (need_cascade && (!pix || v == 0)) {
+              if (need_cascade && (!pix || v == 0 || pix_mv_shape)) {
                   vector<float> chw1024 = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 1024, reference);
                   vd[v].dino1024 = trellis::dinov3_encode(m, chw1024, 1024);
               }
@@ -1717,10 +1731,15 @@ int trellis_run(const trellis::TrellisParams& settings) {
     bool do_tex = cfg.texture;
     // Pixal3D publishes a single (1024) texture flow, where TRELLIS.2 publishes both. The light
     // --res 512 path has no texture model to run at all, so it degrades to geometry only.
-    if (do_tex && pix && !cascade) {
-        FILE* tf = fopen((M + FP + "tex_flow_512.gguf").c_str(), "rb");
+    if (do_tex && pix && (!cascade || pix_mv_shape)) {
+        const std::string tname = cascade ? "tex_flow_1024.gguf" : "tex_flow_512.gguf";
+        FILE* tf = fopen((M + FP + tname).c_str(), "rb");
         if (tf) fclose(tf);
-        else { printf("      (pixal3d ships no res-512 texture flow -- writing geometry only)\n"); do_tex = false; }
+        else {
+            if (cascade) printf("      (pixal3d_%s not found -- writing geometry only)\n", tname.c_str());
+            else         printf("      (pixal3d ships no res-512 texture flow -- writing geometry only)\n");
+            do_tex = false;
+        }
     }
 
     // one shape SLAT flow run -> normalized [32,n] (sparse, CFG 7.5, gi[0.6,1], rescale_t 3)
@@ -1740,15 +1759,16 @@ int trellis_run(const trellis::TrellisParams& settings) {
         trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         trellis::ProjCond pc;
-        const bool use_shape_mv = pix_mv_shape && grid_res == 32 && S == 512;
+        const bool is_hr = (S == 1024);
+        const bool use_shape_mv = pix_mv_shape && ((grid_res == 32 && S == 512) || is_hr);
         if (use_shape_mv) {
             const bool want_naf = (p.proj_ch == 2048) && cfg.naf;
             vector<trellis::Pixal3DView> inputs;
             inputs.reserve(V);
             for (int v = 0; v < V; ++v)
-                inputs.push_back({vd[v].dino,
+                inputs.push_back({is_hr ? vd[v].dino1024 : vd[v].dino,
                                   trellis::pixal3d_camera_view(cam, views[v].az_deg, views[v].el_deg),
-                                  want_naf ? &vd[v].guide : nullptr});
+                                  want_naf ? &(is_hr ? vd[v].guide1024 : vd[v].guide) : nullptr});
             if (want_naf) {
                 trellis::Model nm = trellis::Model::load(M + FP + "naf.gguf", gpu);
                 ModelGuard nm_guard{nm};
@@ -1819,13 +1839,15 @@ int trellis_run(const trellis::TrellisParams& settings) {
         //  an FA limit: re-roll the seed rather than lowering this cap.)
         const int hr_target = cfg.hr_res;
         const int max_tok   = cfg.max_tokens;
-        printf("[4/7] shape SLAT flow (LR 512 -> upsample -> HR %d cascade, max_tok=%d)\n", hr_target, max_tok);
+        printf("[4/7] shape SLAT flow (LR 512%s -> upsample -> HR %d%s cascade, max_tok=%d)\n",
+               pix_mv_shape ? " MV" : "", hr_target, pix_mv_shape ? " MV" : "", max_tok);
         // (1) LR shape flow @res32 with cond_512
         // TRELLIS_MV_REF_LRBUG=1 (ref-* presets only) reproduces the reference cascade, which builds
         // its LR multi-view sampler with the HR flow's resolution.
         const bool lr_bug = std::getenv("TRELLIS_MV_REF_LRBUG") && blend.ref_norm() && mv_on(2);
         const double t_slr = now();
-        lr_norm = shape_flow(M + FP + "shape_flow_512.gguf", coords, cs512,
+        const std::string s512 = pix_mv_shape ? shape_mv_path : (M + FP + "shape_flow_512.gguf");
+        lr_norm = shape_flow(s512, coords, cs512,
                              /*grid_res=*/32, /*S=*/512, /*naf_out=*/512,
                              lr_bug ? flow_model_resolution(M + FP + "shape_flow_1024.gguf") : 0);
         lr_dn.resize(lr_norm.size());
@@ -1864,7 +1886,8 @@ int trellis_run(const trellis::TrellisParams& settings) {
                    trellis::pixal3d_cross_res_agreement(dino1024, 1024, dino, 512,
                                                         hr_res / 16, cam, shc));
         const double t_shr = now();
-        slat_norm = shape_flow(M + FP + "shape_flow_1024.gguf", shc, cs1024,
+        const std::string s1024 = pix_mv_shape ? shape_hr_mv_path : (M + FP + "shape_flow_1024.gguf");
+        slat_norm = shape_flow(s1024, shc, cs1024,
                                /*grid_res=*/hr_res / 16, /*S=*/1024, /*naf_out=*/512);
         dt_shape_hr = now() - t_shr;
         RES = hr_res; cs_dec = &cs1024;
