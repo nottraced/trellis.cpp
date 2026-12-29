@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -25,6 +27,38 @@ static inline P3 cross3(const P3& a, const P3& b) {
     return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
 }
 static inline float dot3(const P3& a, const P3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+enum class ZBufMode { Off, Soft, Hard };
+
+struct ZBufConfig {
+    ZBufMode mode = ZBufMode::Off;
+    int res = 256;
+    float eps_voxels = 4.0f;
+};
+
+static ZBufConfig read_zbuf_config(int dim) {
+    ZBufConfig cfg;
+    const char* env = std::getenv("TRELLIS_D3D_MV_ZBUF");
+    if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0 ||
+        std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+        return cfg;
+    }
+    if (std::strcmp(env, "hard") == 0) cfg.mode = ZBufMode::Hard;
+    else cfg.mode = ZBufMode::Soft;
+
+    cfg.res = std::min(dim, 256);
+    if (const char* r = std::getenv("TRELLIS_D3D_MV_ZBUF_RES")) {
+        int v = std::atoi(r);
+        if (v >= 64) cfg.res = std::min({v, dim, 1024});
+    }
+    cfg.eps_voxels = std::max(1.0f, 4.0f * (float)dim / 512.0f);
+    if (const char* e = std::getenv("TRELLIS_D3D_MV_ZBUF_EPS")) {
+        char* end = nullptr;
+        float v = std::strtof(e, &end);
+        if (end != e && v >= 0.0f && std::isfinite(v)) cfg.eps_voxels = v;
+    }
+    return cfg;
+}
 
 static inline bool overlap_on_axis(const P3 tv[3], const P3& half, const P3& ax) {
     if (ax.x == 0.0f && ax.y == 0.0f && ax.z == 0.0f) return true;
@@ -173,11 +207,149 @@ static std::vector<std::array<int, 3>> voxelize_patches_once(
     return coords;
 }
 
+// Compute per-patch orthographic visibility for cardinal cameras {+Z, +X, -Z, -X}
+// using a two-sided triangle rasterized z-buffer in voxel units.
+static std::vector<std::array<float, 4>> compute_patch_visibility(
+    const std::vector<float>& centered, const std::vector<int32_t>& faces, float scale,
+    int dim, int size, const std::vector<std::array<int, 3>>& coords,
+    const std::vector<int>& index, const ZBufConfig& cfg) {
+    const int grid = dim / size;
+    const float mid = 0.5f * (dim - 1);
+    const int zres = cfg.res;
+    const float to_px = (float)zres / (float)(dim - 1);
+    const size_t plane = (size_t)zres * (size_t)zres;
+
+    auto key = [grid](int x, int y, int z) { return (x * grid + y) * grid + z; };
+    auto cell = [&](float x) { return std::clamp((int)std::floor((x + mid + 0.5f) / size), 0, grid - 1); };
+    auto vertex = [&](int i) {
+        const float* v = centered.data() + 3 * i;
+        return P3{v[0] * scale * mid, v[1] * scale * mid, v[2] * scale * mid};
+    };
+
+    // Orthographic projections aligned with voxel grid:
+    // v=0 (+Z): (u,w,d) = (x,y,z), v=1 (+X): (z,y,x), v=2 (-Z): (x,y,-z), v=3 (-X): (z,y,-x).
+    auto project = [](const P3& p, int v, float& u, float& w, float& d) {
+        switch (v) {
+            case 0: u = p.x; w = p.y; d =  p.z; break;
+            case 1: u = p.z; w = p.y; d =  p.x; break;
+            case 2: u = p.x; w = p.y; d = -p.z; break;
+            default: u = p.z; w = p.y; d = -p.x; break;
+        }
+    };
+
+    auto raster_tri = [&](const P3& a, const P3& b, const P3& c, int v, auto&& emit) {
+        float au, aw, ad, bu, bw, bd, cu, cw, cd;
+        project(a, v, au, aw, ad);
+        project(b, v, bu, bw, bd);
+        project(c, v, cu, cw, cd);
+        const float ax = (au + mid) * to_px, ay = (aw + mid) * to_px;
+        const float bx = (bu + mid) * to_px, by = (bw + mid) * to_px;
+        const float cx = (cu + mid) * to_px, cy = (cw + mid) * to_px;
+        const float mnx = std::min({ax, bx, cx}), mxx = std::max({ax, bx, cx});
+        const float mny = std::min({ay, by, cy}), mxy = std::max({ay, by, cy});
+        const int x0 = std::max(0, (int)std::floor(mnx));
+        const int x1 = std::min(zres - 1, (int)std::floor(mxx));
+        const int y0 = std::max(0, (int)std::floor(mny));
+        const int y1 = std::min(zres - 1, (int)std::floor(mxy));
+        const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        bool hit = false;
+        if (std::fabs(area) > 1e-6f) {
+            const float inv_area = 1.0f / area;
+            for (int py = y0; py <= y1; ++py) {
+                const float sy = (float)py + 0.5f;
+                for (int px = x0; px <= x1; ++px) {
+                    const float sx = (float)px + 0.5f;
+                    const float w0 = ((bx - sx) * (cy - sy) - (by - sy) * (cx - sx)) * inv_area;
+                    const float w1 = ((cx - sx) * (ay - sy) - (cy - sy) * (ax - sx)) * inv_area;
+                    const float w2 = 1.0f - w0 - w1;
+                    if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
+                        const float d = w0 * ad + w1 * bd + w2 * cd;
+                        emit(px, py, d, w0, w1, w2);
+                        hit = true;
+                    }
+                }
+            }
+        }
+        // Keep tiny sub-pixel triangles from punching pinholes in the depth buffer.
+        if (!hit && (x1 - x0 <= 1) && (y1 - y0 <= 1) && std::fabs(area) > 0.0f) {
+            const int px = std::clamp((int)std::floor((ax + bx + cx) / 3.0f), 0, zres - 1);
+            const int py = std::clamp((int)std::floor((ay + by + cy) / 3.0f), 0, zres - 1);
+            const float d = std::max({ad, bd, cd});
+            emit(px, py, d, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+        }
+    };
+
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    std::array<std::vector<float>, 4> zbuf;
+    for (int v = 0; v < 4; ++v) zbuf[v].assign(plane, neg_inf);
+
+    // Pass 1: build two-sided nearest-surface orthographic z-buffer for each cardinal camera.
+    for (size_t f = 0; f < faces.size(); f += 3) {
+        const P3 a = vertex(faces[f]), b = vertex(faces[f + 1]), c = vertex(faces[f + 2]);
+        for (int v = 0; v < 4; ++v) {
+            auto& zb = zbuf[v];
+            raster_tri(a, b, c, v, [&](int px, int py, float d, float, float, float) {
+                float& cur = zb[(size_t)py * zres + px];
+                if (d > cur) cur = d;
+            });
+        }
+    }
+
+    // Pass 2: count visible vs total projected surface samples per patch and camera.
+    const size_t N = coords.size();
+    std::vector<std::array<uint32_t, 4>> tot_cnt(N);
+    std::vector<std::array<uint32_t, 4>> vis_cnt(N);
+    const float eps = cfg.eps_voxels;
+
+    for (size_t f = 0; f < faces.size(); f += 3) {
+        const P3 a = vertex(faces[f]), b = vertex(faces[f + 1]), c = vertex(faces[f + 2]);
+        for (int v = 0; v < 4; ++v) {
+            const auto& zb = zbuf[v];
+            raster_tri(a, b, c, v, [&](int px, int py, float d, float w0, float w1, float w2) {
+                const float x = w0 * a.x + w1 * b.x + w2 * c.x;
+                const float y = w0 * a.y + w1 * b.y + w2 * c.y;
+                const float z = w0 * a.z + w1 * b.z + w2 * c.z;
+                const int idx = index[key(cell(x), cell(y), cell(z))];
+                if (idx < 0) return;
+                tot_cnt[(size_t)idx][v] += 1;
+                if (d >= zb[(size_t)py * zres + px] - eps) {
+                    vis_cnt[(size_t)idx][v] += 1;
+                }
+            });
+        }
+    }
+
+    // Fallback for dilated/grazing patches that had zero rasterized surface samples in view v:
+    // test the patch center against the z-buffer so empty neighbor patches don't drop blindly.
+    std::vector<std::array<float, 4>> vis(N);
+    for (size_t i = 0; i < N; ++i) {
+        const P3 center = {
+            (coords[i][0] + 0.5f) * size - mid - 0.5f,
+            (coords[i][1] + 0.5f) * size - mid - 0.5f,
+            (coords[i][2] + 0.5f) * size - mid - 0.5f,
+        };
+        for (int v = 0; v < 4; ++v) {
+            if (tot_cnt[i][v] > 0) {
+                vis[i][v] = (float)vis_cnt[i][v] / (float)tot_cnt[i][v];
+            } else {
+                float cu, cw, cd;
+                project(center, v, cu, cw, cd);
+                const int px = std::clamp((int)std::floor((cu + mid) * to_px), 0, zres - 1);
+                const int py = std::clamp((int)std::floor((cw + mid) * to_px), 0, zres - 1);
+                const float z = zbuf[v][(size_t)py * zres + px];
+                vis[i][v] = (z == neg_inf || cd >= z - eps - 0.5f * size) ? 1.0f : 0.0f;
+            }
+        }
+    }
+    return vis;
+}
+
 // Accumulate each intersecting face once per patch, weighted by its area. Use
 // the final fitted mesh, not the occupancy shortcut (which skips covered faces).
 static std::vector<std::array<float, 3>> patch_normals(
     const std::vector<float>& centered, std::vector<int32_t> faces, float scale,
-    int dim, int size, const std::vector<std::array<int, 3>>& coords) {
+    int dim, int size, const std::vector<std::array<int, 3>>& coords,
+    const ZBufConfig& zbuf_cfg, std::vector<std::array<float, 4>>* visibility) {
     // A raw dual grid can have mixed winding. Repair a private copy only,
     // leaving the mesh used for occupancy and the single-view path untouched.
     clean_mesh((int)centered.size() / 3, faces, centered.data());
@@ -223,6 +395,16 @@ static std::vector<std::array<float, 3>> patch_normals(
         }
         if (length != 0) normals[i] = {n.x/length, n.y/length, n.z/length};
     }
+    if (zbuf_cfg.mode != ZBufMode::Off) {
+        *visibility = compute_patch_visibility(centered, faces, scale, dim, size, coords, index, zbuf_cfg);
+        if (zbuf_cfg.mode == ZBufMode::Hard)
+            for (auto& patch : *visibility)
+                for (auto& value : patch) value = value > 0.f ? 1.f : 0.f;
+        std::printf("      [d3d-mv-zbuf] mode=%s res=%d eps=%.2f patches=%zu\n",
+                    zbuf_cfg.mode == ZBufMode::Hard ? "hard" : "soft",
+                    zbuf_cfg.res, zbuf_cfg.eps_voxels, coords.size());
+        std::fflush(stdout);
+    }
     return normals;
 }
 
@@ -230,7 +412,10 @@ static std::vector<std::array<float, 3>> patch_normals(
 
 std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolution,
                                                  int patch_size, int max_tokens,
-                                                 std::vector<std::array<float, 3>>* normals) {
+                                                 std::vector<std::array<float, 3>>* normals,
+                                                 std::vector<std::array<float, 4>>* visibility) {
+    if (visibility) visibility->clear();
+    const ZBufConfig zbuf_cfg = normals && visibility ? read_zbuf_config(resolution) : ZBufConfig{};
     const int V = coarse.V();
     if (V == 0 || coarse.F() == 0)
         throw std::runtime_error("d3d_mesh_patches: empty coarse mesh");
@@ -256,7 +441,7 @@ std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolut
     if (coords.empty())
         throw std::runtime_error("d3d_mesh_patches: no occupied patches produced");
     if ((int)coords.size() <= max_tokens) {
-        if (normals) *normals = patch_normals(centered, coarse.faces, 1.f, resolution, patch_size, coords);
+        if (normals) *normals = patch_normals(centered, coarse.faces, 1.f, resolution, patch_size, coords, zbuf_cfg, visibility);
         return coords;
     }
 
@@ -297,26 +482,90 @@ std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolut
     printf("      [d3d] stage %d^3: fitted scale=%.4f -> %zu patches (<= %d)\n",
            resolution, best_scale, best_coords.size(), max_tokens);
     std::fflush(stdout);
-    if (normals) *normals = patch_normals(centered, coarse.faces, best_scale, resolution, patch_size, best_coords);
+    if (normals) *normals = patch_normals(centered, coarse.faces, best_scale, resolution, patch_size, best_coords, zbuf_cfg, visibility);
     return best_coords;
 }
 
 std::array<float, 4> d3d_view_weights(const std::array<float, 3>& normal,
-                                      const std::vector<int>& yaw, float power) {
+                                      const std::vector<int>& yaw, float power,
+                                      const std::array<float, 4>* vis_ptr) {
     // CLI camera directions in order of increasing azimuth: +Z, +X, -Z, -X.
     const std::array<float, 4> dot = {normal[2], normal[0], -normal[2], -normal[0]};
-    std::array<float, 4> w{};
-    float peak = 0;
+    std::array<float, 4> raw{};
+    float raw_peak = 0;
     for (size_t i = 0; i < yaw.size(); ++i) {
-        w.at(i) = std::max(0.f, dot.at(yaw[i] / 90));
-        peak = std::max(peak, w[i]);
+        raw.at(i) = std::max(0.f, dot.at(yaw[i] / 90));
+        raw_peak = std::max(raw_peak, raw[i]);
     }
-    if (!peak) return {1, 0, 0, 0};
+
+    if (vis_ptr) {
+        std::array<float, 4> vis{};
+        float peak = 0.0f;
+        float neg_peak = 0.0f;
+        int best_vis = -1;
+        float best_score = -2.0f;
+        for (size_t i = 0; i < yaw.size(); ++i) {
+            const int dir = yaw[i] / 90;
+            const float raw_v = std::clamp((*vis_ptr)[dir], 0.0f, 1.0f);
+            vis[i] = raw_v;
+            if (vis[i] > 0.0f) {
+                peak = std::max(peak, raw[i]);
+                neg_peak = std::max(neg_peak, -dot[dir]);
+                // Fallback tie-break when all visible cameras have dot <= 0:
+                // prefer the visible camera most aligned with the flipped normal (-n),
+                // weighted by visibility.
+                const float score = std::max(0.0f, -dot[dir]) * vis[i] + 1e-4f * vis[i];
+                if (score > best_score) {
+                    best_score = score;
+                    best_vis = (int)i;
+                }
+            }
+        }
+        if (peak > 0.0f) {
+            std::array<float, 4> w{};
+            float sum = 0.0f;
+            for (size_t i = 0; i < yaw.size(); ++i) {
+                if (vis[i] > 0.0f && raw[i] > 0.0f) {
+                    w[i] = std::pow(raw[i] / peak, power) * vis[i];
+                    sum += w[i];
+                }
+            }
+            if (sum > 0.0f) {
+                for (float& v : w) v /= sum;
+                return w;
+            }
+        }
+        // Every visible camera faces the back side of the mesh normal (likely flipped
+        // winding on a non-manifold coarse sheet): blend visible cameras using -dot.
+        if (neg_peak > 0.0f) {
+            std::array<float, 4> w{};
+            float sum = 0.0f;
+            for (size_t i = 0; i < yaw.size(); ++i) {
+                if (vis[i] > 0.0f && dot[yaw[i] / 90] < 0.0f) {
+                    w[i] = std::pow(-dot[yaw[i] / 90] / neg_peak, power) * vis[i];
+                    sum += w[i];
+                }
+            }
+            if (sum > 0.0f) {
+                for (float& v : w) v /= sum;
+                return w;
+            }
+        }
+        if (best_vis >= 0) {
+            std::array<float, 4> w{};
+            w[best_vis] = 1.0f;
+            return w;
+        }
+        // All requested cameras occluded: fall through to unmasked cosine weights.
+    }
+
+    if (!raw_peak) return {1, 0, 0, 0};
     // Rescale before pow to avoid underflow for grazing angles or high powers.
+    std::array<float, 4> w{};
     float sum = 0;
-    for (float& v : w) {
-        v = std::pow(v / peak, power);
-        sum += v;
+    for (size_t i = 0; i < yaw.size(); ++i) {
+        w[i] = std::pow(raw[i] / raw_peak, power);
+        sum += w[i];
     }
     for (float& v : w) v /= sum;
     return w;

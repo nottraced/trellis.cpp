@@ -932,13 +932,15 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         if (cfg.d3d_cfg >= 0.0f) p.guidance_scale = cfg.d3d_cfg;
 
         vector<std::array<float, 3>> normals;
+        vector<std::array<float, 4>> visibility;
         mv.coords = trellis::d3d_mesh_patches(cur_mesh, p.resolution, p.patch_size, cfg.d3d_max_tokens,
-                                               multi ? &normals : nullptr);
+                                               multi ? &normals : nullptr, multi ? &visibility : nullptr);
         const auto& patch_coords = mv.coords;
         if (multi) {
             mv.weights.resize(normals.size());
             for (size_t j = 0; j < normals.size(); ++j)
-                mv.weights[j] = trellis::d3d_view_weights(normals[j], mv.yaw, cfg.d3d_mv_power);
+                mv.weights[j] = trellis::d3d_view_weights(normals[j], mv.yaw, cfg.d3d_mv_power,
+                                                         visibility.empty() ? nullptr : &visibility.at(j));
         }
         printf("      stage %d^3: depth=%d C_dec=%d patches=%zu (max_tokens=%d) image=%d\n",
                p.resolution, p.depth, p.decoder_hidden_size, patch_coords.size(), cfg.d3d_max_tokens, p.image_size);

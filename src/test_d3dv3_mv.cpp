@@ -64,6 +64,12 @@ static void weights() {
     CHECK(d3d_view_weights({-1,0,0}, {0,90}, 8)[0] == 1);
     CHECK(d3d_view_weights({-1,0,0}, {0,270,90}, 8)[1] == 1);
 
+    const std::array<float, 4> rear_only{0,0,1,0}, hidden{}, partial{1,.5f,0,0};
+    CHECK(d3d_view_weights(face[0], yaw, 8, &rear_only)[2] == 1);
+    CHECK(d3d_view_weights(face[0], {0,180}, 8, &rear_only)[1] == 1);
+    CHECK(d3d_view_weights(face[0], yaw, 8, &hidden)[0] == 1);
+    CHECK(std::abs(d3d_view_weights({1,0,1}, yaw, 8, &partial)[0] - 2.f/3) < 1e-6f);
+
     // Degenerate triangles still mark patches but contribute no normal.
     Mesh line{{-1,0,0, 0,0,0, 1,0,0}, {0,1,2}};
     std::vector<Normal> radial;
