@@ -77,6 +77,66 @@ bool check_faces_compat(const TrellisParams& p, std::string& error) {
     return true;
 }
 
+bool check_ss_compat(const TrellisParams& p, std::string& error) {
+    if (p.shape_seed < -1 || p.shape_seed > (int64_t)UINT32_MAX) {
+        error = "shape-seed must be -1 (continue SS RNG) or in 0..4294967295";
+        return false;
+    }
+    if (p.ss_only && !p.load_ss64.empty()) {
+        error = "--ss-only cannot be combined with --load-ss64";
+        return false;
+    }
+    if (p.ss_only) {
+        if (p.bg_only) {
+            error = "--ss-only cannot be combined with --bg-only";
+            return false;
+        }
+        if (p.family == ModelFamily::Direct3D || p.direct3d) {
+            error = "--ss-only is not supported with --model direct3d";
+            return false;
+        }
+        if (!p.refine_mesh.empty() || !p.texture_mesh.empty()) {
+            error = "--ss-only cannot be combined with --refine-mesh or --texture-mesh";
+            return false;
+        }
+        if (!p.save_shape.empty() || !p.load_shape.empty()) {
+            error = "--ss-only cannot be combined with --save-shape or --load-shape";
+            return false;
+        }
+        if (p.shape_seed >= 0) {
+            error = "--ss-only skips shape sampling and cannot be combined with --shape-seed";
+            return false;
+        }
+        if (p.retopo) {
+            error = "--ss-only cannot be combined with --retopo";
+            return false;
+        }
+    }
+    if (!p.load_ss64.empty()) {
+        if (p.bg_only) {
+            error = "--load-ss64 cannot be combined with --bg-only";
+            return false;
+        }
+        if (p.family == ModelFamily::Direct3D || p.direct3d) {
+            error = "--load-ss64 is not supported with --model direct3d";
+            return false;
+        }
+        if (!p.refine_mesh.empty() || !p.texture_mesh.empty()) {
+            error = "--load-ss64 cannot be combined with --refine-mesh or --texture-mesh";
+            return false;
+        }
+        if (!p.load_shape.empty()) {
+            error = "--load-ss64 cannot be combined with --load-shape";
+            return false;
+        }
+    }
+    if (p.shape_seed >= 0 && !p.load_shape.empty()) {
+        error = "--shape-seed cannot be combined with --load-shape";
+        return false;
+    }
+    return true;
+}
+
 bool parse_mv_stages(const std::string& value, unsigned& out, std::string& error) {
     if (value == "all")  { out = 7; return true; }
     if (value == "none") { out = 0; return true; }
@@ -245,6 +305,7 @@ void print_usage(const char* argv0, bool server) {
         "                          while a backend compute is running (TRELLIS_VERBOSE=1;\n"
         "                          =2 also dumps the per-op histogram of each graph)\n"
         "  -s, --seed N            RNG seed (0/default: random)\n"
+        "      --shape-seed N      independent shape RNG (0..4294967295)\n"
         "      --tex-seed N        independent texture RNG (0..4294967295)\n"
         "      --reference-crop    tight alpha crop + Lanczos (default, --no-reference-crop to disable)\n"
         "      --project-pbr       project texels to the surface (default, --no-project-pbr to disable)\n"
@@ -305,6 +366,8 @@ void print_usage(const char* argv0, bool server) {
         "      --voxply            also dump the voxel point cloud as .ply\n"
         "      --dump-slat         dump the structured latent to disk\n"
         "      --dump-ss64 PATH    dump raw 64^3 float32 SS logits before 2^3 pooling (+ .json)\n"
+        "      --load-ss64 PATH    load raw 64^3 float32 SS logits, skip SS flow/decode\n"
+        "      --ss-only           run through SS flow/decode (+ optional --dump-ss64) and exit\n"
         "      --drop-floor-slabs  drop thin disconnected bottom-plane slab components (Y-up)\n"
         "  -h, --help              show this help\n");
 }
@@ -404,7 +467,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   else { fprintf(stderr, "[trellis] --sched expects on or off\n"); return false; } }
         else if (a == "--vulkan-fallback")      { p.vulkan_fallback = 1; }
         else if (a == "--no-vulkan-fallback")   { p.vulkan_fallback = 0; }
-        else if (a == "-s" || a == "--seed" || a == "--tex-seed") {
+        else if (a == "-s" || a == "--seed" || a == "--shape-seed" || a == "--tex-seed") {
             const char* v = need(a.c_str());
             uint32_t seed;
             if (!v || !parse_seed(v, seed)) {
@@ -412,6 +475,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                 return false;
             }
             if (a == "--tex-seed") p.tex_seed = seed;
+            else if (a == "--shape-seed") p.shape_seed = seed;
             else p.seed = seed;
         }
         else if (a == "--save-shape" || a == "--load-shape") {
@@ -483,6 +547,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--voxply")               { p.voxply = true; }
         else if (a == "--dump-slat")            { p.dump_slat = true; }
         else if (a == "--dump-ss64")            { const char* v = need(a.c_str()); if (!v || !*v) return false; p.dump_ss64 = v; }
+        else if (a == "--load-ss64")            { const char* v = need(a.c_str()); if (!v || !*v) return false; p.load_ss64 = v; }
+        else if (a == "--ss-only")              { p.ss_only = true; }
         else if (a == "--drop-floor-slabs")     { p.drop_floor_slabs = true; }
         else if (!a.empty() && a[0] == '-')     { fprintf(stderr, "[trellis] unknown option: %s\n", a.c_str()); return false; }
         else if (positional == 0)               { p.image  = a; positional = 1; }
@@ -499,6 +565,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
     {
         std::string error;
         if (!check_faces_compat(p, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; }
+        if (!check_ss_compat(p, error))    { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; }
     }
     if (!p.retopo && p.retopo_no_weld_fill) {
         fprintf(stderr,"[trellis] --retopo-no-weld-fill requires --retopo\n");

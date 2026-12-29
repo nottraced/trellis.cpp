@@ -1040,6 +1040,14 @@ static std::vector<std::array<int,3>> quantize_with_backoff(const std::vector<st
 
 int trellis_run(const trellis::TrellisParams& settings) {
     auto cfg = settings;
+    {
+        std::string ss_err;
+        if (!trellis::check_ss_compat(cfg, ss_err)) {
+            fprintf(stderr, "[trellis] %s\n", ss_err.c_str());
+            return 1;
+        }
+    }
+    const bool load_ss64 = !cfg.load_ss64.empty();
     trellis::ShapeCheckpoint checkpoint;
     const bool reuse = !cfg.load_shape.empty();
     if (reuse || !cfg.save_shape.empty()) {
@@ -1127,6 +1135,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // Unbuffered, not line-buffered: MSVCRT treats _IOLBF as full buffering, which
     // swallows stage progress when piped (e.g. under Lemonade) if the process crashes.
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (cfg.shape_seed >= 0) printf("[trellis] shape seed %lld\n", (long long)cfg.shape_seed);
     if (cfg.tex_seed >= 0) printf("[trellis] texture seed %lld\n", (long long)cfg.tex_seed);
     uint32_t run_seed = cfg.seed;
     if (run_seed == 0) {
@@ -1201,11 +1210,11 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // Only TRELLIS.2 blends velocities. Pixal3D fuses per-view features once before sampling.
     auto mv_on = [&](unsigned bit) { return !pix && V > 1 && (cfg.mv_stages & bit) != 0; };
     if (pix_mv) {
-        if (pix_mv_ss && !cfg.bg_only && !std::ifstream(ss_path, std::ios::binary)) {
+        if (pix_mv_ss && !cfg.bg_only && !load_ss64 && !std::ifstream(ss_path, std::ios::binary)) {
             fprintf(stderr, "[trellis] Pixal3D multi-view SS requires a readable %s\n", ss_path.c_str());
             return 1;
         }
-        if (pix_mv_shape) {
+        if (pix_mv_shape && !cfg.ss_only) {
             if (cfg.res_explicit && cfg.cascade) {
                 fprintf(stderr, "[trellis] Pixal3D multi-view shape currently supports --res 512 only\n");
                 return 1;
@@ -1220,10 +1229,15 @@ int trellis_run(const trellis::TrellisParams& settings) {
             if (!cfg.shape_steps) cfg.shape_steps = 1;
             if (!cfg.gsh_explicit) cfg.gsh = 1.0f;
         }
-        if (pix_mv_shape) {
+        if (cfg.ss_only) {
+            if (pix_mv_ss) printf("[mv] Pixal3D SS-only averages %d views\n", V);
+            else           printf("[mv] Pixal3D SS-only uses view 0\n");
+        } else if (pix_mv_shape) {
             printf("[mv] Pixal3D %s averages %d views, shape 512 averages %d views (steps=%d, gsh=%.2f)\n",
-                   pix_mv_ss ? "SS" : "SS(view 0)", V, V,
+                   load_ss64 ? "SS(loaded)" : (pix_mv_ss ? "SS" : "SS(view 0)"), V, V,
                    trellis::stage_steps(cfg.shape_steps, cfg.steps), cfg.gsh);
+        } else if (load_ss64) {
+            printf("[mv] Pixal3D SS(loaded), shape and texture use view 0\n");
         } else {
             printf("[mv] Pixal3D SS averages %d views, shape and texture use view 0\n", V);
         }
@@ -1293,6 +1307,27 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // Direct3D-V3 geometry refiner mode (--model direct3d / --direct3d).
     if (cfg.family == trellis::ModelFamily::Direct3D || cfg.direct3d) {
         return run_direct3d_pipeline(cfg, requested_backend, retopo_driver, retopo_run, run_seed, t0);
+    }
+
+    // Preload and validate --load-ss64 before running bg removal or DINOv3.
+    vector<float> loaded_ss64;
+    vector<std::array<int,3>> loaded_ss_coords;
+    if (load_ss64) {
+        std::string err;
+        if (!trellis::load_ss64_logits(cfg.load_ss64, loaded_ss64, &err)) {
+            fprintf(stderr, "[trellis] %s\n", err.c_str());
+            return 1;
+        }
+        loaded_ss_coords = trellis::ss_coords(loaded_ss64, 64, 32);
+        if (loaded_ss_coords.empty()) {
+            fprintf(stderr, "[trellis] load-ss64: %s contains no active voxels @res32\n", cfg.load_ss64.c_str());
+            return 1;
+        }
+        size_t n64 = 0;
+        for (float x : loaded_ss64) if (x > 0.0f) ++n64;
+        printf("[ss] preloaded %s (N64=%zu, N32=%zu)\n",
+               cfg.load_ss64.c_str(), n64, loaded_ss_coords.size());
+        if (cfg.dump_ss64.empty()) std::vector<float>().swap(loaded_ss64);
     }
 
     // --refine-mesh: load and normalise the mesh up front so a bad file fails before any model
@@ -1438,14 +1473,14 @@ int trellis_run(const trellis::TrellisParams& settings) {
     // Raw [0,1] guides for NAF. The DINOv3 branch wants the ImageNet-normalized tensor; NAF's
     // image encoder wants the unnormalized one, so both are kept. Shape MV needs one guide per view.
     vector<float> guide, guide1024;
-    if (pix && cfg.naf) {
+    if (pix && cfg.naf && !cfg.ss_only) {
         const int n_guides = pix_mv_shape ? V : 1;
         for (int v = 0; v < n_guides; ++v)
             vd[v].guide = trellis::cutout_to_chw01(vd[v].cutout, vd[v].cut_sz, 512);
         guide = vd[0].guide;
         if (cascade) guide1024 = trellis::cutout_to_chw01(vd[0].cutout, vd[0].cut_sz, 1024);
     }
-    if (pix && cfg.drop_floor_slabs && V > 1) {
+    if (pix && cfg.drop_floor_slabs && V > 1 && !cfg.ss_only) {
         mv_masks.resize(V);
         for (int v = 0; v < V; ++v) {
             const int sz = vd[v].cut_sz;
@@ -1458,16 +1493,19 @@ int trellis_run(const trellis::TrellisParams& settings) {
         }
     }
 
-    printf("[2/6] DINOv3 conditioning%s\n", V > 1 ? (" (" + std::to_string(V) + " views)").c_str() : "");
+    const bool need_cascade = cascade && !cfg.ss_only;
+    const bool need_all_views_dino = V > 1 && (!pix || (pix_mv_ss && !load_ss64) || pix_mv_shape);
+    const int n_dino_views = need_all_views_dino ? V : 1;
+    printf("[2/6] DINOv3 conditioning%s\n", n_dino_views > 1 ? (" (" + std::to_string(n_dino_views) + " views)").c_str() : "");
     st_t = now();
     // full token stream per view: 5 global + (S/16)^2 patches. The normalized pixel tensors are
     // per view and dropped as soon as that view is encoded.
     { trellis::Model m = trellis::Model::load(M + "/dinov3.gguf", gpu);
       try {
-          for (int v = 0; v < V; ++v) {
+          for (int v = 0; v < n_dino_views; ++v) {
               { vector<float> chw = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 512, reference);
                 vd[v].dino = trellis::dinov3_encode(m, chw, 512); }
-              if (cascade && (!pix || v == 0)) {
+              if (need_cascade && (!pix || v == 0)) {
                   vector<float> chw1024 = trellis::normalize_cutout(vd[v].cutout, vd[v].cut_sz, 1024, reference);
                   vd[v].dino1024 = trellis::dinov3_encode(m, chw1024, 1024);
               }
@@ -1483,24 +1521,24 @@ int trellis_run(const trellis::TrellisParams& settings) {
     constexpr size_t N_GLOBAL_FLOAT = 5 * 1024;
     vector<float> cond    = pix ? vector<float>(dino.begin(), dino.begin() + N_GLOBAL_FLOAT) : dino;
     vector<float> cond1024;
-    if (cascade)
+    if (need_cascade)
         cond1024 = pix ? vector<float>(dino1024.begin(), dino1024.begin() + N_GLOBAL_FLOAT) : dino1024;
     const int Lc = (int)(cond.size() / 1024);
     vector<float> neg(cond.size(), 0.0f);
-    const int Lc1024 = cascade ? (int)(cond1024.size() / 1024) : 0;
+    const int Lc1024 = need_cascade ? (int)(cond1024.size() / 1024) : 0;
     vector<float> neg1024(cond1024.size(), 0.0f);
-    printf("      cond tokens=%d%s\n", Lc, cascade ? (" / 1024-cond tokens=" + std::to_string(Lc1024)).c_str() : "");
+    printf("      cond tokens=%d%s\n", Lc, need_cascade ? (" / 1024-cond tokens=" + std::to_string(Lc1024)).c_str() : "");
     slat_stats("cond_512 (DINOv3@512)", cond);
-    if (cascade) slat_stats("cond_1024 (DINOv3@1024)", cond1024);
+    if (need_cascade) slat_stats("cond_1024 (DINOv3@1024)", cond1024);
     dt_dino = now() - st_t; st_t = now();
     // Per-stage condition sets: view 0 is `cond` above; views 1.. are their full DINOv3 streams
     // for TRELLIS.2. Pixal3D builds a separate fused SS condition below.
     CondSet cs512{ { cond.data() }, neg.data(), Lc }, cs1024{ { cond1024.data() }, neg1024.data(), Lc1024 };
-    for (int v = 1; !pix && v < V; ++v) {
-        if ((int)(vd[v].dino.size() / 1024) != Lc || (cascade && (int)(vd[v].dino1024.size() / 1024) != Lc1024))
+    for (int v = 1; !pix && v < n_dino_views; ++v) {
+        if ((int)(vd[v].dino.size() / 1024) != Lc || (need_cascade && (int)(vd[v].dino1024.size() / 1024) != Lc1024))
             throw std::runtime_error("multi-view: view " + std::to_string(v) + " has a different DINOv3 token count");
         cs512.pos.push_back(vd[v].dino.data());
-        if (cascade) cs1024.pos.push_back(vd[v].dino1024.data());
+        if (need_cascade) cs1024.pos.push_back(vd[v].dino1024.data());
     }
     // One multi-view flow run's conditioning: the stage's conds + per-token weights. `ref_res` is
     // the stage flow's own resolution, used by the ref-* presets only.
@@ -1588,6 +1626,24 @@ int trellis_run(const trellis::TrellisParams& settings) {
             refine_fine = std::move(dg.coords);
         }
         if (refine_fine.empty()) { fprintf(stderr, "--refine-mesh: the mesh voxelized to nothing\n"); return 1; }
+    } else if (load_ss64) {
+        printf("[3/6] sparse structure loaded from %s (skipped SS flow + decode)\n", cfg.load_ss64.c_str());
+        coords = std::move(loaded_ss_coords);
+        if (!cfg.dump_ss64.empty()) {
+            std::string derr;
+            if (!trellis::dump_ss64_logits(cfg.dump_ss64, loaded_ss64, coords, &derr)) {
+                fprintf(stderr, "[trellis] %s\n", derr.c_str());
+                return 1;
+            }
+            std::vector<float>().swap(loaded_ss64);
+        }
+        if (cfg.shape_seed < 0) {
+            // Advance rng/randn identically to SS's noise(8*4096) draw so Shape (and
+            // continuing Texture) noise matches a full run with the same --seed.
+            for (size_t i = 0; i < 8 * 4096; ++i) (void)randn(rng);
+        }
+        if (cfg.voxply) { FILE*f=fopen("out/myvox.ply","wb"); if (f) { fprintf(f,"ply\nformat binary_little_endian 1.0\nelement vertex %zu\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n",coords.size()); for(auto&c:coords){float p[3]={(c[0]+0.5f)/32-0.5f,(c[1]+0.5f)/32-0.5f,(c[2]+0.5f)/32-0.5f}; fwrite(p,4,3,f);} fclose(f); } }
+        printf("      active voxels @res32 = %d\n", (int)coords.size());
     } else {
     printf("[3/6] sparse-structure flow + decode\n");
     {
@@ -1645,8 +1701,18 @@ int trellis_run(const trellis::TrellisParams& settings) {
     if (cfg.voxply) { FILE*f=fopen("out/myvox.ply","wb"); fprintf(f,"ply\nformat binary_little_endian 1.0\nelement vertex %zu\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n",coords.size()); for(auto&c:coords){float p[3]={(c[0]+0.5f)/32-0.5f,(c[1]+0.5f)/32-0.5f,(c[2]+0.5f)/32-0.5f}; fwrite(p,4,3,f);} fclose(f); }
     printf("      active voxels @res32 = %d\n", (int)coords.size());
     if (coords.empty()) { fprintf(stderr, "no voxels produced\n"); return 1; }
-    }   // !refine
+    }   // !refine && !load_ss64
     dt_ss = now() - st_t; st_t = now();
+    if (cfg.ss_only) {
+        printf("  [stage-time] bg=%.2fs dino=%.2fs ss=%.2fs\n", dt_bg, dt_dino, dt_ss);
+        printf("[ss-only] done in %.1fs\n", now() - t0);
+        return 0;
+    }
+
+    if (!reuse && cfg.shape_seed >= 0) {
+        rng.seed(uint32_t(cfg.shape_seed));
+        randn.reset();
+    }
 
     bool do_tex = cfg.texture;
     // Pixal3D publishes a single (1024) texture flow, where TRELLIS.2 publishes both. The light
@@ -1862,15 +1928,16 @@ int trellis_run(const trellis::TrellisParams& settings) {
     bool slab_dropped = false;
     if (pix && cfg.drop_floor_slabs) {
         std::function<bool(const float*)> vert_ok;
+        std::vector<trellis::CameraParams> vcams;
+        int min_support = 0;
         int valid_masks = 0;
         for (const auto& mk : mv_masks) if (!mk.alpha.empty()) ++valid_masks;
         if (valid_masks >= 2 && valid_masks == V) {
-            std::vector<trellis::CameraParams> vcams;
             vcams.reserve(V);
             for (int v = 0; v < V; ++v)
                 vcams.push_back(trellis::pixal3d_camera_view(cam, views[v].az_deg, views[v].el_deg));
-            const int min_support = std::max(1, (3 * V + 3) / 4);
-            vert_ok = [&](const float* p) -> bool {
+            min_support = std::max(1, (3 * V + 3) / 4);
+            vert_ok = [&mv_masks, &vcams, min_support, V](const float* p) -> bool {
                 int sup = 0;
                 for (int v = 0; v < V; ++v) {
                     const auto& mk = mv_masks[v];

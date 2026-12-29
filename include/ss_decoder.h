@@ -25,4 +25,10 @@ bool dump_ss64_logits(const std::string& path,
                       const std::vector<std::array<int,3>>& coords32,
                       std::string* err = nullptr);
 
+// Load raw 64^3 float32 SS occupancy logits (torch [1,1,64,64,64] xyz layout) from `path`.
+// Validates exact byte size (64^3 * sizeof(float)) and rejects non-finite values.
+bool load_ss64_logits(const std::string& path,
+                      std::vector<float>& logits,
+                      std::string* err = nullptr);
+
 } // namespace trellis

@@ -44,6 +44,7 @@ struct TrellisParams {
     int threads = 0;            // CPU backend thread count; 0 = auto (all cores).
                                 // ggml's own default is GGML_DEFAULT_N_THREADS == 4.
     uint32_t seed = 0;
+    int64_t shape_seed = -1; // -1 continues the SS RNG stream, 0 is a valid independent seed
     int64_t tex_seed = -1; // -1 continues the shape RNG stream, 0 is a valid independent seed
     bool reference_crop = true;
     bool dense_uv = true;
@@ -104,6 +105,8 @@ struct TrellisParams {
     bool voxply = false;        // dump out/myvox.ply              (debug)
     bool dump_slat = false;     // dump /tmp/hr_slat.bin           (debug)
     std::string dump_ss64;      // --dump-ss64 PATH: dump raw 64^3 SS float32 logits before 2^3 pooling
+    std::string load_ss64;      // --load-ss64 PATH: load raw 64^3 SS float32 logits, skip SS flow/decode
+    bool ss_only = false;       // --ss-only: run through SS flow/decode (+ optional dump) and exit
     bool drop_floor_slabs = false; // --drop-floor-slabs: drop thin disconnected bottom-plane slabs
     bool dump_bg = false;       // also write the bg-removal cutout as <out>_cutout.png
     bool dump_tex = false;      // also write <out>_base.png / _normal.png (or TRELLIS_DUMP_TEX=1)
@@ -216,6 +219,9 @@ bool parse_faces_arg(const char* value, TrellisParams& p, std::string& error);
 // --faces only steers the QEM path; reject it alongside --decim (cluster grid or 0 = keep
 // full mesh) rather than silently ignoring it. Call after all params are applied.
 bool check_faces_compat(const TrellisParams& p, std::string& error);
+
+// Validate --ss-only / --load-ss64 / --shape-seed compatibility with the rest of params.
+bool check_ss_compat(const TrellisParams& p, std::string& error);
 
 // ---- UV atlas size (--atlas / server field "atlas") ----
 // Side length in px of the square textures baked onto the mesh (base color + metallic/

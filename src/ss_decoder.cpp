@@ -7,6 +7,8 @@
 #include "ggml-alloc.h"
 
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
@@ -207,6 +209,46 @@ bool dump_ss64_logits(const std::string& path,
     for (int y = 0; y < 16; ++y)
         if (n64_y[(size_t)y]) std::printf(" y%d=%zu", y, n64_y[(size_t)y]);
     std::printf("\n");
+    return true;
+}
+
+bool load_ss64_logits(const std::string& path,
+                      std::vector<float>& logits,
+                      std::string* err) {
+    constexpr int S = 64;
+    constexpr size_t expected = (size_t)S * S * S;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        if (err) *err = "load-ss64: cannot open " + path + " for reading";
+        return false;
+    }
+    std::vector<float> buf(expected);
+    const size_t nr = std::fread(buf.data(), sizeof(float), expected, f);
+    const bool read_err = std::ferror(f) != 0;
+    uint8_t extra = 0;
+    const bool has_extra = (nr == expected && !read_err && std::fread(&extra, 1, 1, f) != 0);
+    std::fclose(f);
+    if (read_err) {
+        if (err) *err = "load-ss64: read error while reading " + path;
+        return false;
+    }
+    if (nr != expected || has_extra) {
+        if (err) {
+            *err = "load-ss64: expected exactly " + std::to_string(expected * sizeof(float)) +
+                   " bytes (64^3 float32) in " + path;
+        }
+        return false;
+    }
+    for (size_t i = 0; i < expected; ++i) {
+        if (!std::isfinite(buf[i])) {
+            if (err) {
+                *err = "load-ss64: non-finite logit at index " + std::to_string(i) +
+                       " in " + path;
+            }
+            return false;
+        }
+    }
+    logits = std::move(buf);
     return true;
 }
 
