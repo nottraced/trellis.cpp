@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "multiview.h"
+#include "direct3d_geom.h"
 
 namespace trellis {
 
@@ -155,6 +156,9 @@ struct TrellisParams {
 
     // ---- Direct3D-V3 geometry refiner (--model direct3d / --direct3d) ----
     bool direct3d = false;           // run Direct3D-V3 geometry refiner (and optionally texture)
+    std::string texture_models; // optional independent Stage 3 GGUF directory
+    int remesh_res = 0;         // 0 inherits the legacy geometry resolution
+    ZBufMode d3d_mv_zbuf = ZBufMode::Environment;
     std::string coarse_mesh;         // optional coarse mesh for Direct3D-V3 (else TRELLIS.2 Stage-1)
     std::string geom_image;          // optional separate image for Direct3D-V3 geometry conditioning
     int   d3d_steps      = 10;       // Direct3D-V3 flow-matching steps (default 10)
@@ -164,6 +168,14 @@ struct TrellisParams {
     std::vector<int> d3d_mv_steps;  // sorted zero-based indices, empty selects last for multiple views
     float d3d_mv_power = 8.0f;
     bool d3d_mv_shared_uncond = false;
+
+    // Compose stages without changing the geometry runner or its model directory.
+    TrellisParams texture_stage() const {
+        auto stage = *this;
+        if (!texture_models.empty()) stage.models = texture_models;
+        if (remesh_res) stage.set_res(remesh_res);
+        return stage;
+    }
 
     bool help = false;          // --help requested
 

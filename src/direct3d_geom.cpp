@@ -28,23 +28,24 @@ static inline P3 cross3(const P3& a, const P3& b) {
 }
 static inline float dot3(const P3& a, const P3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-enum class ZBufMode { Off, Soft, Hard };
-
 struct ZBufConfig {
     ZBufMode mode = ZBufMode::Off;
     int res = 256;
     float eps_voxels = 4.0f;
 };
 
-static ZBufConfig read_zbuf_config(int dim) {
+static ZBufConfig read_zbuf_config(int dim, ZBufMode mode) {
     ZBufConfig cfg;
     const char* env = std::getenv("TRELLIS_D3D_MV_ZBUF");
-    if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0 ||
-        std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
-        return cfg;
+    if (mode == ZBufMode::Environment) {
+        if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0 ||
+            std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) {
+            return cfg;
+        }
+        mode = std::strcmp(env, "hard") == 0 ? ZBufMode::Hard : ZBufMode::Soft;
     }
-    if (std::strcmp(env, "hard") == 0) cfg.mode = ZBufMode::Hard;
-    else cfg.mode = ZBufMode::Soft;
+    if (mode == ZBufMode::Off) return cfg;
+    cfg.mode = mode;
 
     cfg.res = std::min(dim, 256);
     if (const char* r = std::getenv("TRELLIS_D3D_MV_ZBUF_RES")) {
@@ -413,9 +414,10 @@ static std::vector<std::array<float, 3>> patch_normals(
 std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolution,
                                                  int patch_size, int max_tokens,
                                                  std::vector<std::array<float, 3>>* normals,
-                                                 std::vector<std::array<float, 4>>* visibility) {
+                                                 std::vector<std::array<float, 4>>* visibility,
+                                                 ZBufMode mode) {
     if (visibility) visibility->clear();
-    const ZBufConfig zbuf_cfg = normals && visibility ? read_zbuf_config(resolution) : ZBufConfig{};
+    const ZBufConfig zbuf_cfg = normals && visibility ? read_zbuf_config(resolution, mode) : ZBufConfig{};
     const int V = coarse.V();
     if (V == 0 || coarse.F() == 0)
         throw std::runtime_error("d3d_mesh_patches: empty coarse mesh");

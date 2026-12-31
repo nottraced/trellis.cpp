@@ -1,0 +1,24 @@
+# Native multiview pipeline
+
+Use a coarse Y-up mesh and four orthographic RGB images in the same frame.
+Direct3D owns geometry, the front cutout and background removal. The optional
+second directory supplies the shape encoder, texture DINO, flow and decoder.
+Use an SMD-merged flow for the four-step recipe.
+
+```sh
+trellis-cli --model direct3d --coarse-mesh coarse.glb \
+  --view front.png:0 --view right.png:90 --view back.png:180 --view left.png:270 \
+  --models models_direct3d --texture-models models_smd_trellis2 \
+  --res 512 --d3d-steps 10 --d3d-cfg 4 --d3d-mv-steps all --d3d-mv-zbuf soft \
+  --remesh-res 1024 --tex-res 1024 --tex-steps 4 --normal-map on \
+  --atlas 4096 --faces 900000 --seed 742604386 --tex-seed 742604386 \
+  --fa-f32 --require-gpu -o model.glb
+```
+
+The geometry grid remains 512. The explicit remesh setting selects the postprocess
+grid and its default face and atlas budgets. Set texture resolution explicitly for
+a single-resolution bundle. With no overrides the legacy settings apply.
+The z-buffer flag overrides TRELLIS_D3D_MV_ZBUF for this run only. Existing
+resolution and tolerance environment variables still apply. Use --no-texture
+without the two PBR overrides for a reusable clay mesh. Run --texture-mesh
+separately when iterating on PBR. Do not combine --texture-mesh with --model direct3d.

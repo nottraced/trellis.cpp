@@ -934,7 +934,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         vector<std::array<float, 3>> normals;
         vector<std::array<float, 4>> visibility;
         mv.coords = trellis::d3d_mesh_patches(cur_mesh, p.resolution, p.patch_size, cfg.d3d_max_tokens,
-                                               multi ? &normals : nullptr, multi ? &visibility : nullptr);
+                                               multi ? &normals : nullptr, multi ? &visibility : nullptr, cfg.d3d_mv_zbuf);
         const auto& patch_coords = mv.coords;
         if (multi) {
             mv.weights.resize(normals.size());
@@ -979,7 +979,12 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
 
     if (cfg.texture) {
         printf("[d3d 4/4] texturing Direct3D-V3 mesh via TRELLIS.2 PBR pipeline\n");
-        return texture_arbitrary_mesh(std::move(cur_mesh), target_res, cfg, rgb_cutout, rgb_sz,
+        const auto stage = cfg.texture_stage();
+        const int remesh = cfg.remesh_res ? cfg.remesh_res : target_res;
+        printf("      texture models=%s remesh=%d\n", stage.models.c_str(), remesh);
+        // Release per-view DINO embeddings before loading the texture flow.
+        mv = {};
+        return texture_arbitrary_mesh(std::move(cur_mesh), remesh, stage, rgb_cutout, rgb_sz,
                                       retopo_driver, retopo_run, run_seed, t0);
     }
 
@@ -1218,6 +1223,16 @@ int trellis_run(const trellis::TrellisParams& settings) {
             return 1;
         }
     }
+    if (!cfg.texture_models.empty()) {
+        // Fail before the expensive geometry pass if the separate PBR bundle is incomplete.
+        const int res = cfg.tex_res > 0 ? cfg.tex_res : (cfg.texture_stage().cascade ? 1024 : 512);
+        for (const std::string& file : std::vector<std::string>{
+                "shape_enc.gguf", "dinov3.gguf", "tex_dec.gguf", "tex_flow_" + std::to_string(res) + ".gguf"}) {
+            const auto path = fs::path(cfg.texture_models) / file;
+            if (!fs::is_regular_file(path))
+                throw std::runtime_error("missing texture model: " + path.string());
+        }
+    }
     const int V = (int)views.size();
     const bool pix_mv = pix && V > 1;
     const std::string ss_path = M + (pix_mv ? "/pixal3d_ss_flow_mv.gguf" :
@@ -1293,8 +1308,10 @@ int trellis_run(const trellis::TrellisParams& settings) {
         const bool bg_on_cpu = backend_is_htp(requested_backend);
         auto cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, cut_sz);
         if (cutout.empty()) return 1;
-        const int geom_res = cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512);
-        return texture_arbitrary_mesh(std::move(mesh), geom_res, cfg, cutout, cut_sz,
+        const auto stage = cfg.texture_stage();
+        const int geom_res = cfg.remesh_res ? cfg.remesh_res :
+            (cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512));
+        return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, cutout, cut_sz,
                                       retopo_driver, retopo_run, run_seed, t0);
     }
 

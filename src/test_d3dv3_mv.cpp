@@ -91,6 +91,11 @@ static void weights() {
         std::vector<Normal> normals;
         auto coords = d3d_mesh_patches(cube, 64, 8, limit, &normals);
         CHECK(coords == d3d_mesh_patches(cube, 64, 8, limit));
+        std::vector<std::array<float, 4>> visibility;
+        CHECK(coords == d3d_mesh_patches(cube, 64, 8, limit, &normals, &visibility, ZBufMode::Soft));
+        CHECK(visibility.size() == coords.size());
+        CHECK(coords == d3d_mesh_patches(cube, 64, 8, limit, &normals, &visibility, ZBufMode::Off));
+        CHECK(visibility.empty());
         CHECK(coords.size() == normals.size() && coords.size() <= (size_t)limit);
         int faces = 0;
         for (size_t i = 0; i < coords.size(); ++i) {
@@ -123,6 +128,23 @@ static void arguments() {
     CHECK(parse_d3d_mv_steps("8,10,12",15,steps) && steps == std::vector<int>{8,10,12});
     for (auto bad : {"","-1","15","10,","2,,3","1,1","mid,2","3x","99999999999"})
         CHECK(!parse_d3d_mv_steps(bad,15,steps));
+    TrellisParams pipeline;
+    CHECK(cli({"test","--direct3d","f","--view","b:180","--res","512","--models","geometry",
+               "--texture-models","smd","--remesh-res","1024","--tex-res","1024",
+               "--d3d-mv-steps","all","--d3d-mv-zbuf","soft"},pipeline));
+    const auto tex = pipeline.texture_stage();
+    CHECK(pipeline.models == "geometry" && pipeline.hr_res == 512 && !pipeline.cascade);
+    CHECK(tex.models == "smd" && tex.hr_res == 1024 && tex.cascade);
+    CHECK(pipeline.d3d_mv_zbuf == ZBufMode::Soft && pipeline.d3d_mv_steps.size() == 10);
+    for (auto args : std::vector<std::vector<std::string>>{
+        {"test","--direct3d","f","--remesh-res","0"},
+        {"test","--direct3d","f","--texture-mesh","m.glb"},
+        {"test","--direct3d","f","--no-texture","--texture-models","smd"},
+        {"test","--direct3d","f","--d3d-mv-zbuf","soft"},
+        {"test","f","--remesh-res","1024"}}) {
+        TrellisParams invalid;
+        CHECK(!cli(args, invalid));
+    }
     TrellisParams single, multi, pair;
     CHECK(cli({"test","--model","direct3d","front.png"},single));
     CHECK(single.image == "front.png" && single.views.empty() && single.d3d_steps == 10 &&
@@ -217,6 +239,8 @@ int main() {
     rotations();
     weights();
     arguments();
+    trajectory(10,"all",68);
+    trajectory(10,"all",47,true);
     trajectory(15,nullptr,27);
     trajectory(15,"last",30);
     trajectory(15,"mid",33);

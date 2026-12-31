@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <charconv>
 #include <climits>
+#include <numeric>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -116,6 +117,12 @@ bool blend_params_of(const TrellisParams& p, BlendParams& out, std::string& erro
 
 bool parse_d3d_mv_steps(const std::string& spec, int steps, std::vector<int>& out) {
     if (steps <= 0) return false;
+    if (spec == "all") {
+        if (steps > 10000) return false;
+        out.resize(steps);
+        std::iota(out.begin(), out.end(), 0);
+        return true;
+    }
     if (spec == "last") { out = {steps - 1}; return true; }
     if (spec == "mid") { out = {std::min(steps - 1, (int)std::round(2.0 * steps / 3))}; return true; }
     std::vector<int> indices;
@@ -163,6 +170,15 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
     }
     if (!p.texture_mesh.empty() && (v.size() > 1 || !p.refine_mesh.empty())) {
         error = "--texture-mesh requires a single image and cannot be combined with --refine-mesh";
+        return false;
+    }
+    if (direct3d && !p.texture_mesh.empty()) {
+        error = "Direct3D uses --coarse-mesh, not --texture-mesh";
+        return false;
+    }
+    if ((!p.texture_models.empty() || p.remesh_res) &&
+        (!p.texture || (!direct3d && p.texture_mesh.empty()) || p.bg_only)) {
+        error = "--texture-models and --remesh-res require textured Direct3D or --texture-mesh";
         return false;
     }
     if (direct3d) {
@@ -251,6 +267,8 @@ void print_usage(const char* argv0, bool server) {
         "                          to run. pixal3d swaps DINOv3 cross-attention for view-aligned\n"
         "                          projection; direct3d runs Direct3D-V3 sparse surface refinement\n"
         "                          (paired with TRELLIS.2 PBR texturing unless --no-texture).\n"
+        "      --texture-models DIR  independent GGUF directory for mesh PBR (default --models)\n"
+        "      --remesh-res N      mesh PBR remesh grid, independent of geometry (512 or 1024)\n"
         "      --texture-mesh PATH texture an existing mesh (.glb/.gltf/.obj/.ply) from the input\n"
         "                          image using TRELLIS.2 shape_enc + tex_flow + tex_dec\n"
         "      --direct3d          alias for --model direct3d\n"
@@ -262,7 +280,8 @@ void print_usage(const char* argv0, bool server) {
         "      --d3d-cfg F         Direct3D-V3 CFG scale                         (default 7.0)\n"
         "      --d3d-mv-steps SPEC  experimental Direct3D geometry with 2-4 views (0 first, then\n"
         "                          unique 90/180/270, EL=0). last (default), mid (nearest t=2/3),\n"
-        "                          or zero-based steps per stage, e.g. 8,10,12\n"
+        "                          all or zero-based steps per stage, e.g. 8,10,12\n"
+        "      --d3d-mv-zbuf MODE  off, soft or hard (default TRELLIS_D3D_MV_ZBUF)\n"
         "      --d3d-mv-power P    positive exponent for normal/camera cosine weights (default 8)\n"
         "      --d3d-mv-shared-uncond  reuse front CFG negative (default per view)\n"
         "      --d3d-max-tokens N  Direct3D-V3 max active 8^3 patches per stage  (default 20000)\n"
@@ -427,6 +446,27 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   else if (std::strcmp(v, "pixal3d") == 0)  { p.family = ModelFamily::Pixal3D;  p.direct3d = false; }
                                                   else if (std::strcmp(v, "direct3d") == 0) { p.family = ModelFamily::Direct3D; p.direct3d = true;  }
                                                   else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d|direct3d)\n", v); return false; } }
+        else if (a == "--texture-models") {
+            const char* v = need(a.c_str());
+            if (!v || !*v) return false;
+            p.texture_models = v;
+        }
+        else if (a == "--remesh-res") {
+            const char* v = need(a.c_str());
+            if (!v || !integer(v, p.remesh_res)) return false;
+            if (p.remesh_res != 512 && p.remesh_res != 1024) {
+                fprintf(stderr, "[trellis] --remesh-res expects 512 or 1024\n");
+                return false;
+            }
+        }
+        else if (a == "--d3d-mv-zbuf") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            if (!std::strcmp(v, "off")) p.d3d_mv_zbuf = ZBufMode::Off;
+            else if (!std::strcmp(v, "soft")) p.d3d_mv_zbuf = ZBufMode::Soft;
+            else if (!std::strcmp(v, "hard")) p.d3d_mv_zbuf = ZBufMode::Hard;
+            else { fprintf(stderr, "[trellis] --d3d-mv-zbuf expects off, soft or hard\n"); return false; }
+        }
         else if (a == "--texture-mesh")         { const char* v = need(a.c_str()); if (!v) return false; p.texture_mesh = v; }
         else if (a == "--direct3d")             { p.family = ModelFamily::Direct3D; p.direct3d = true; }
         else if (a == "--coarse-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.coarse_mesh = v; }
@@ -554,11 +594,11 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
     }
     if (mv_steps && !parse_d3d_mv_steps(mv_steps, p.d3d_steps, p.d3d_mv_steps)) {
-        fprintf(stderr, "[trellis] --d3d-mv-steps expects last, mid or unique indices in [0,%d] separated by commas\n",
+        fprintf(stderr, "[trellis] --d3d-mv-steps expects last, mid, all or unique indices in [0,%d] separated by commas\n",
                 p.d3d_steps - 1);
         return false;
     }
-    if ((mv_steps || mv_power_set || p.d3d_mv_shared_uncond) &&
+    if ((mv_steps || mv_power_set || p.d3d_mv_shared_uncond || p.d3d_mv_zbuf != ZBufMode::Environment) &&
         (!p.direct3d || p.views.size() + (p.image.empty() ? 0 : 1) < 2)) {
         fprintf(stderr, "[trellis] --d3d-mv-* requires --model direct3d and 2-4 views\n");
         return false;
