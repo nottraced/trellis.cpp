@@ -50,6 +50,46 @@ struct D3DWindowPartition {
 D3DWindowPartition d3d_window_partition(const std::vector<std::array<int, 3>>& coords,
                                         int window_size, int shift_window);
 
+// Precomputed 1D trig lookup table for Direct3D-V3 3D interleaved RoPE.
+// Bitwise-equivalent to computing cos/sin(coord * freq) per token while
+// avoiding repeated trig calls across view switches.
+struct D3DRopeTable {
+    int half = 0;
+    int fd = 0;
+    int max_coord = 0; // exclusive upper bound covered by LUT
+    std::vector<float> freqs;
+    std::vector<float> cos_lut; // [max_coord * fd]
+    std::vector<float> sin_lut; // [max_coord * fd]
+
+    void init(int hidden_size, int num_heads, int initial_max_coord = 0);
+    void ensure_coord(int needed_max_coord); // exclusive upper bound
+    void fill(const std::vector<std::array<int, 3>>& coords,
+              std::vector<float>& rcos, std::vector<float>& rsin);
+};
+
+// Bounded cache of 3D window partitions keyed by exact patch coordinates.
+// Keeps zero cached copies for single-view runs; caches up to kMaxEntries
+// distinct coordinate frames when set_coords switches views repeatedly.
+struct D3DWindowCache {
+    static constexpr size_t kMaxEntries = 4;
+    struct Entry {
+        std::vector<std::array<int, 3>> coords;
+        D3DWindowPartition win0;
+        D3DWindowPartition win1;
+    };
+    std::vector<Entry> entries;
+    int active = -1;
+    int evict_ = 0;
+    int calls_ = 0;
+    int window_size = 0;
+    int shift_window = 0;
+
+    // Updates win0/win1 for `coords`. Returns true on cache miss (freshly partitioned).
+    bool select(const std::vector<std::array<int, 3>>& coords,
+                int win_size, int shift_win,
+                D3DWindowPartition& win0, D3DWindowPartition& win1);
+};
+
 // Direct3D-V3 single-stage SparseDiT + PixelAttentionDecoder forward pass.
 //   x_in: [patch_size^3 * N] patch-major noisy SDF latents
 //   t   : scalar timestep in [0, 1] (multiplied internally by p.time_factor)
@@ -71,6 +111,8 @@ private:
     D3DParams p_;
     int N_ = 0, Lc_ = 0;
     D3DWindowPartition win0_, win1_;
+    D3DWindowCache win_cache_;
+    D3DRopeTable rope_table_;
     std::vector<float> rcos_, rsin_;   // [N * (head_dim/2)]
     struct Persistent;
     std::unique_ptr<Persistent> persistent_;

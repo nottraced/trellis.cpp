@@ -801,6 +801,165 @@ D3DWindowPartition d3d_window_partition(const std::vector<std::array<int, 3>>& c
     return wp;
 }
 
+void D3DRopeTable::init(int hidden_size, int num_heads, int initial_max_coord) {
+    const int hd = hidden_size / num_heads;
+    half = hd / 2;
+    fd = half / 3;
+    max_coord = 0;
+    freqs.resize((size_t)fd);
+    for (int j = 0; j < fd; ++j) {
+        freqs[(size_t)j] = 1.0f / std::pow(10000.0f, (float)j / (float)fd);
+    }
+    cos_lut.clear();
+    sin_lut.clear();
+    if (initial_max_coord > 0) ensure_coord(initial_max_coord);
+}
+
+void D3DRopeTable::ensure_coord(int needed_max_coord) {
+    static constexpr int kMaxLutCoord = 512;
+    if (fd <= 0 || needed_max_coord <= max_coord || max_coord >= kMaxLutCoord) return;
+    const int next_max = std::min(kMaxLutCoord, std::max(needed_max_coord, max_coord > 0 ? max_coord * 2 : 64));
+    cos_lut.resize((size_t)next_max * (size_t)fd);
+    sin_lut.resize((size_t)next_max * (size_t)fd);
+    for (int c = max_coord; c < next_max; ++c) {
+        float* c_row = cos_lut.data() + (size_t)c * (size_t)fd;
+        float* s_row = sin_lut.data() + (size_t)c * (size_t)fd;
+        const float cf = (float)c;
+        for (int j = 0; j < fd; ++j) {
+            const float ang = cf * freqs[(size_t)j];
+            c_row[j] = std::cos(ang);
+            s_row[j] = std::sin(ang);
+        }
+    }
+    max_coord = next_max;
+}
+
+void D3DRopeTable::fill(const std::vector<std::array<int, 3>>& coords,
+                        std::vector<float>& rcos, std::vector<float>& rsin) {
+    const size_t n = coords.size();
+    const size_t total = n * (size_t)half;
+    const bool resized = (rcos.size() != total || rsin.size() != total);
+    if (resized) {
+        rcos.assign(total, 1.0f);
+        rsin.assign(total, 0.0f);
+    }
+    if (n == 0 || fd <= 0) return;
+
+    int hi = 0;
+    bool all_nonneg = true;
+    for (size_t i = 0; i < n; ++i) {
+        const int cx = coords[i][0], cy = coords[i][1], cz = coords[i][2];
+        if ((cx | cy | cz) < 0) all_nonneg = false;
+        if (cx > hi) hi = cx;
+        if (cy > hi) hi = cy;
+        if (cz > hi) hi = cz;
+    }
+    ensure_coord(hi + 1);
+
+    const size_t chunk_bytes = (size_t)fd * sizeof(float);
+    const int tail_start = 3 * fd;
+    const bool has_tail = !resized && tail_start < half;
+    if (all_nonneg && hi < max_coord) {
+        for (size_t i = 0; i < n; ++i) {
+            float* c_dst = rcos.data() + i * (size_t)half;
+            float* s_dst = rsin.data() + i * (size_t)half;
+            for (int a = 0; a < 3; ++a) {
+                const size_t off = (size_t)coords[i][a] * (size_t)fd;
+                std::memcpy(c_dst + (size_t)a * (size_t)fd, cos_lut.data() + off, chunk_bytes);
+                std::memcpy(s_dst + (size_t)a * (size_t)fd, sin_lut.data() + off, chunk_bytes);
+            }
+            if (has_tail) {
+                std::fill(c_dst + tail_start, c_dst + half, 1.0f);
+                std::fill(s_dst + tail_start, s_dst + half, 0.0f);
+            }
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        float* c_dst = rcos.data() + i * (size_t)half;
+        float* s_dst = rsin.data() + i * (size_t)half;
+        for (int a = 0; a < 3; ++a) {
+            const int coord = coords[i][a];
+            if (coord >= 0 && coord < max_coord) {
+                const size_t off = (size_t)coord * (size_t)fd;
+                std::memcpy(c_dst + (size_t)a * (size_t)fd, cos_lut.data() + off, chunk_bytes);
+                std::memcpy(s_dst + (size_t)a * (size_t)fd, sin_lut.data() + off, chunk_bytes);
+            } else {
+                const float cf = (float)coord;
+                for (int j = 0; j < fd; ++j) {
+                    const float ang = cf * freqs[(size_t)j];
+                    c_dst[(size_t)a * (size_t)fd + (size_t)j] = std::cos(ang);
+                    s_dst[(size_t)a * (size_t)fd + (size_t)j] = std::sin(ang);
+                }
+            }
+        }
+        if (has_tail) {
+            std::fill(c_dst + tail_start, c_dst + half, 1.0f);
+            std::fill(s_dst + tail_start, s_dst + half, 0.0f);
+        }
+    }
+}
+
+bool D3DWindowCache::select(const std::vector<std::array<int, 3>>& coords,
+                            int win_size, int shift_win,
+                            D3DWindowPartition& win0, D3DWindowPartition& win1) {
+    if (window_size != win_size || shift_window != shift_win) {
+        entries.clear();
+        active = -1;
+        evict_ = 0;
+        calls_ = 0;
+        window_size = win_size;
+        shift_window = shift_win;
+    }
+
+    const size_t bytes = coords.size() * sizeof(std::array<int, 3>);
+    for (size_t k = 0; k < entries.size(); ++k) {
+        if (entries[k].coords.size() == coords.size() &&
+            (bytes == 0 || std::memcmp(entries[k].coords.data(), coords.data(), bytes) == 0)) {
+            if ((int)k == active) return false;
+            if (active >= 0) {
+                std::swap(win0, entries[(size_t)active].win0);
+                std::swap(win1, entries[(size_t)active].win1);
+            }
+            std::swap(win0, entries[k].win0);
+            std::swap(win1, entries[k].win1);
+            active = (int)k;
+            return false;
+        }
+    }
+
+    // Compute before mutating the active slot for exception safety.
+    D3DWindowPartition new_win0 = d3d_window_partition(coords, win_size, 0);
+    D3DWindowPartition new_win1 = d3d_window_partition(coords, win_size, shift_win);
+    if (active >= 0) {
+        std::swap(win0, entries[(size_t)active].win0);
+        std::swap(win1, entries[(size_t)active].win1);
+        active = -1;
+    }
+    win0 = std::move(new_win0);
+    win1 = std::move(new_win1);
+
+    // Leave single-view runs with zero cached copies.
+    if (calls_ == 0) {
+        calls_ = 1;
+        return true;
+    }
+
+    if (entries.size() < kMaxEntries) {
+        active = (int)entries.size();
+        entries.push_back({ coords, {}, {} });
+    } else {
+        active = evict_;
+        evict_ = (evict_ + 1) % (int)kMaxEntries;
+        auto& slot = entries[(size_t)active];
+        slot.coords = coords;
+        slot.win0 = {};
+        slot.win1 = {};
+    }
+    return true;
+}
+
 D3DRunner::D3DRunner(const Model& m, const D3DParams& p,
                      const std::vector<std::array<int, 3>>& coords, int n_cond)
     : m_(m), p_(p), N_((int)coords.size()), Lc_(n_cond) {
@@ -858,10 +1017,9 @@ D3DRunner::D3DRunner(const Model& m, const D3DParams& p,
 
 void D3DRunner::set_coords(const std::vector<std::array<int, 3>>& coords) {
     if (coords.size() != (size_t)N_) throw std::invalid_argument("d3d: patch count changed");
-    win0_ = d3d_window_partition(coords, p_.window_size, 0);
-    win1_ = d3d_window_partition(coords, p_.window_size, p_.shift_window);
+    const bool cache_miss = win_cache_.select(coords, p_.window_size, p_.shift_window, win0_, win1_);
 
-    if (std::strncmp(ggml_backend_name(m_.backend), "ROCm", 4) == 0) {
+    if (cache_miss && std::strncmp(ggml_backend_name(m_.backend), "ROCm", 4) == 0) {
         int padded = 0, extra = 0;
         for (const auto* win : { &win0_, &win1_ }) {
             for (int len : win->lens) {
@@ -876,24 +1034,11 @@ void D3DRunner::set_coords(const std::vector<std::array<int, 3>>& coords) {
         }
     }
 
-    // Precompute 3D interleaved-pair RoPE tables [N * (head_dim / 2)].
-    const int hd = p_.hidden_size / p_.num_heads;
-    const int half = hd / 2;
-    const int fd = half / 3;
-    std::vector<float> freqs(fd);
-    for (int j = 0; j < fd; ++j) freqs[j] = 1.0f / std::pow(10000.0f, (float)j / (float)fd);
-    rcos_.assign((size_t)N_ * half, 1.0f);
-    rsin_.assign((size_t)N_ * half, 0.0f);
-    for (int i = 0; i < N_; ++i) {
-        int cx = coords[i][0], cy = coords[i][1], cz = coords[i][2];
-        for (int pp = 0; pp < 3 * fd; ++pp) {
-            float ang = (pp < fd) ? (cx * freqs[pp])
-                      : (pp < 2 * fd) ? (cy * freqs[pp - fd])
-                      : (cz * freqs[pp - 2 * fd]);
-            rcos_[(size_t)i * half + pp] = std::cos(ang);
-            rsin_[(size_t)i * half + pp] = std::sin(ang);
-        }
+    // Precompute 3D interleaved-pair RoPE tables [N * (head_dim / 2)] via 1D LUT.
+    if (rope_table_.half == 0) {
+        rope_table_.init(p_.hidden_size, p_.num_heads, p_.resolution / p_.patch_size);
     }
+    rope_table_.fill(coords, rcos_, rsin_);
 
     if (persistent_) upload_coords();
 }

@@ -3,6 +3,7 @@
 #include "direct3d_sampler.h"
 #include "trellis_args.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -244,10 +245,383 @@ static void trajectory(int steps, const char* spec, int expected, bool shared = 
     CHECK(x == result);
 }
 
-int main() {
+// Reference copy of the pre-optimization blend_views loop for equivalence tests and CPU benchmarks.
+template<class Runner>
+static void blend_views_ref(Runner& runner, const D3DParams& p, const D3DMultiView& mv,
+                            const Floats& latents, float t, const float* uncond,
+                            const Floats& front_uncond, Floats& out, int& n_fwd) {
+    const size_t n = mv.coords.size();
+    std::vector<Coord> coords(n);
+    Floats rotated(latents.size());
+    for (size_t j = 0; j < n; ++j)
+        for (int k = 0; k < 512; ++k) out[j*512+k] *= mv.weights[j][0];
+
+    for (size_t v = 1; v < mv.yaw.size(); ++v) {
+        const auto perm = voxel_permutation(mv.yaw[v]);
+        for (size_t j = 0; j < n; ++j) {
+            coords[j] = rotate_coord(mv.coords[j], p.resolution / 8, mv.yaw[v]);
+            for (int k = 0; k < 512; ++k) rotated[j*512+perm[k]] = latents[j*512+k];
+        }
+        runner.set_coords(coords);
+        const auto& positive = runner.forward(rotated, t, mv.contexts[v].data());
+        ++n_fwd;
+        const bool need_neg = uncond && !mv.shared_uncond;
+        const Floats* negative = nullptr;
+        if (need_neg) {
+            negative = &runner.forward(rotated, t, uncond);
+            ++n_fwd;
+        }
+        for (size_t j = 0; j < n; ++j) {
+            const float w = mv.weights[j][v];
+            if (w == 0) continue;
+            for (int k = 0; k < 512; ++k) {
+                const size_t dst = j*512+k, src = j*512+perm[k];
+                float x0 = positive[src];
+                if (uncond) {
+                    const float u = mv.shared_uncond ? front_uncond[dst] : (*negative)[src];
+                    x0 = u + p.guidance_scale * (x0 - u);
+                }
+                out[dst] += w * std::clamp(x0, p.clamp_min, p.clamp_max);
+            }
+        }
+    }
+    runner.set_coords(mv.coords);
+}
+
+static void rope_ref(const std::vector<Coord>& coords, int hidden_size, int num_heads,
+                     Floats& rcos, Floats& rsin) {
+    const int n = (int)coords.size();
+    const int hd = hidden_size / num_heads;
+    const int half = hd / 2;
+    const int fd = half / 3;
+    Floats freqs(fd);
+    for (int j = 0; j < fd; ++j) freqs[j] = 1.0f / std::pow(10000.0f, (float)j / (float)fd);
+    rcos.assign((size_t)n * half, 1.0f);
+    rsin.assign((size_t)n * half, 0.0f);
+    for (int i = 0; i < n; ++i) {
+        int cx = coords[i][0], cy = coords[i][1], cz = coords[i][2];
+        for (int pp = 0; pp < 3 * fd; ++pp) {
+            float ang = (pp < fd) ? (cx * freqs[pp])
+                      : (pp < 2 * fd) ? (cy * freqs[pp - fd])
+                      : (cz * freqs[pp - 2 * fd]);
+            rcos[(size_t)i * half + pp] = std::cos(ang);
+            rsin[(size_t)i * half + pp] = std::sin(ang);
+        }
+    }
+}
+
+static bool same_partition(const D3DWindowPartition& a, const D3DWindowPartition& b) {
+    return a.fwd == b.fwd && a.bwd == b.bwd && a.starts == b.starts && a.lens == b.lens;
+}
+
+static std::vector<Coord> make_shell_coords(size_t n, int grid) {
+    std::vector<Coord> coords;
+    coords.reserve(n);
+    std::mt19937 rng(12345);
+    std::uniform_int_distribution<int> dist(0, grid - 1);
+    for (size_t i = 0; i < n; ++i) {
+        coords.push_back({dist(rng), dist(rng), dist(rng)});
+    }
+    return coords;
+}
+
+static void coord_cache_and_rope() {
+    // 1. Bitwise equivalence for standard Direct3D-V3 dimensions (512/1024/1536) and odd tail.
+    for (int grid : {64, 128, 192}) {
+        const auto base = make_shell_coords(512, grid);
+        D3DRopeTable table;
+        table.init(1536, 16, grid);
+        Floats rcos_ref, rsin_ref, rcos_new, rsin_new;
+        for (int yaw : {0, 90, 180, 270}) {
+            std::vector<Coord> rotated(base.size());
+            for (size_t i = 0; i < base.size(); ++i) rotated[i] = rotate_coord(base[i], grid, yaw);
+            rope_ref(rotated, 1536, 16, rcos_ref, rsin_ref);
+            table.fill(rotated, rcos_new, rsin_new);
+            CHECK(rcos_new.size() == rcos_ref.size() && rsin_new.size() == rsin_ref.size());
+            CHECK(std::memcmp(rcos_new.data(), rcos_ref.data(), rcos_ref.size() * sizeof(float)) == 0);
+            CHECK(std::memcmp(rsin_new.data(), rsin_ref.data(), rsin_ref.size() * sizeof(float)) == 0);
+        }
+    }
+    // Non-multiple-of-3 half (hd=16, half=8, fd=2, tail=2) plus negative & >512 fallback coords.
+    {
+        const std::vector<Coord> edge{{-3, 0, 5}, {600, 17, 511}, {10, -1, 512}, {0, 0, 0}};
+        D3DRopeTable table;
+        table.init(128, 8, 64);
+        Floats rcos_ref, rsin_ref, rcos_new, rsin_new;
+        rope_ref(edge, 128, 8, rcos_ref, rsin_ref);
+        table.fill(edge, rcos_new, rsin_new);
+        CHECK(std::memcmp(rcos_new.data(), rcos_ref.data(), rcos_ref.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(rsin_new.data(), rsin_ref.data(), rsin_ref.size() * sizeof(float)) == 0);
+        // Second call reuses existing buffer; tail must still be 1.0 / 0.0.
+        table.fill(edge, rcos_new, rsin_new);
+        CHECK(std::memcmp(rcos_new.data(), rcos_ref.data(), rcos_ref.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(rsin_new.data(), rsin_ref.data(), rsin_ref.size() * sizeof(float)) == 0);
+    }
+
+    // 2. D3DWindowCache: zero extra copies on single-view, exact match across cycling and eviction.
+    const auto base = make_shell_coords(256, 64);
+    std::vector<std::vector<Coord>> frames(5);
+    for (int v = 0; v < 4; ++v) {
+        frames[v].resize(base.size());
+        for (size_t i = 0; i < base.size(); ++i) frames[v][i] = rotate_coord(base[i], 64, 90 * v);
+    }
+    frames[4] = make_shell_coords(256, 64);
+    for (auto& c : frames[4]) c[0] = (c[0] + 1) % 64; // ensure distinct from view 0
+
+    D3DWindowCache cache;
+    D3DWindowPartition w0, w1;
+    // Call 1 (constructor / single-view): miss, no cached copies allocated.
+    CHECK(cache.select(frames[0], 32, 16, w0, w1));
+    CHECK(cache.entries.empty());
+    CHECK(same_partition(w0, d3d_window_partition(frames[0], 32, 0)));
+    CHECK(same_partition(w1, d3d_window_partition(frames[0], 32, 16)));
+
+    // First sweep over views 1, 2, 3, 0 fills all 4 cache slots.
+    int misses = 0, hits = 0;
+    for (int step = 0; step < 3; ++step) {
+        for (int v : {1, 2, 3, 0}) {
+            const bool miss = cache.select(frames[v], 32, 16, w0, w1);
+            if (miss) ++misses; else ++hits;
+            CHECK(same_partition(w0, d3d_window_partition(frames[v], 32, 0)));
+            CHECK(same_partition(w1, d3d_window_partition(frames[v], 32, 16)));
+        }
+    }
+    CHECK(misses == 4 && hits == 8 && cache.entries.size() == 4);
+
+    // Repeating active view hits immediately without swapping.
+    CHECK(!cache.select(frames[0], 32, 16, w0, w1));
+    CHECK(same_partition(w0, d3d_window_partition(frames[0], 32, 0)));
+    CHECK(same_partition(w1, d3d_window_partition(frames[0], 32, 16)));
+
+    // Adding a 5th distinct frame evicts one slot and stays exact for all frames.
+    CHECK(cache.select(frames[4], 32, 16, w0, w1));
+    CHECK(cache.entries.size() == 4);
+    CHECK(same_partition(w0, d3d_window_partition(frames[4], 32, 0)));
+    CHECK(same_partition(w1, d3d_window_partition(frames[4], 32, 16)));
+    for (int v = 0; v < 5; ++v) {
+        cache.select(frames[v], 32, 16, w0, w1);
+        CHECK(same_partition(w0, d3d_window_partition(frames[v], 32, 0)));
+        CHECK(same_partition(w1, d3d_window_partition(frames[v], 32, 16)));
+    }
+}
+
+struct BenchStubRunner {
+    std::vector<Coord> last_coords;
+    Floats pos, neg;
+    const Floats& forward(const Floats&, float, const float* ctx) {
+        return (*ctx == 0.0f) ? neg : pos;
+    }
+    void set_coords(const std::vector<Coord>& c) {
+        if (!c.empty()) last_coords = {c.front()};
+    }
+};
+
+static void blend_equivalence() {
+    D3DParams p;
+    p.resolution = 512;
+    p.guidance_scale = 4.0f;
+    p.clamp_min = -1.0f;
+    p.clamp_max = 1.0f;
+
+    D3DMultiView mv;
+    mv.coords = make_shell_coords(16, 64);
+    mv.yaw = {0, 90, 180, 270};
+    mv.contexts = {{1}, {2}, {3}, {4}};
+    mv.weights.resize(mv.coords.size());
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    std::normal_distribution<float> randn(0.0f, 1.0f);
+    for (size_t j = 0; j < mv.coords.size(); ++j) {
+        if (j == 0) mv.weights[j] = {1.0f, 0.0f, 0.0f, 0.0f};
+        else if (j == 1) mv.weights[j] = {0.0f, 1.0f, 0.0f, 0.0f};
+        else {
+            float s = 0;
+            for (int v = 0; v < 4; ++v) { mv.weights[j][v] = u01(rng); s += mv.weights[j][v]; }
+            for (int v = 0; v < 4; ++v) mv.weights[j][v] /= s;
+        }
+    }
+    const size_t total = mv.coords.size() * 512;
+    Floats latents(total), base_out(total), front_uncond(total);
+    BenchStubRunner r_ref, r_new;
+    r_ref.pos.resize(total);
+    r_ref.neg.resize(total);
+    for (size_t k = 0; k < total; ++k) {
+        latents[k] = randn(rng);
+        base_out[k] = std::clamp(randn(rng), -1.0f, 1.0f);
+        front_uncond[k] = randn(rng);
+        r_ref.pos[k] = randn(rng);
+        r_ref.neg[k] = randn(rng);
+    }
+    latents[0] = -0.0f;
+    base_out[0] = -0.0f;
+    r_new.pos = r_ref.pos;
+    r_new.neg = r_ref.neg;
+
+    const float zero = 0.0f;
+    for (int mode = 0; mode < 3; ++mode) {
+        const float* uncond = (mode == 0) ? nullptr : &zero;
+        mv.shared_uncond = (mode == 2);
+        Floats out_ref = base_out, out_new = base_out;
+        int f_ref = 0, f_new = 0;
+        blend_views_ref(r_ref, p, mv, latents, 0.5f, uncond, front_uncond, out_ref, f_ref);
+        auto scratch = prepare_multiview(p, mv);
+        blend_views(r_new, p, mv, scratch, latents, 0.5f, uncond, front_uncond, out_new, f_new);
+        CHECK(f_ref == f_new);
+        CHECK(std::memcmp(out_ref.data(), out_new.data(), total * sizeof(float)) == 0);
+    }
+}
+
+static double median_ms(std::vector<double>& v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+static void run_benchmark() {
+    const size_t N = 20000;
+    const int grid = 64;
+    const int steps = 10;
+    const int iters = 5;
+    D3DParams p;
+    p.resolution = 512;
+    p.steps = steps;
+    p.guidance_scale = 4.0f;
+    p.clamp_min = -1.0f;
+    p.clamp_max = 1.0f;
+    p.hidden_size = 1536;
+    p.num_heads = 16;
+    p.window_size = 32;
+    p.shift_window = 16;
+
+    D3DMultiView mv;
+    mv.coords = make_shell_coords(N, grid);
+    mv.yaw = {0, 90, 180, 270};
+    mv.contexts = {{1}, {2}, {3}, {4}};
+    mv.weights.resize(N);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> randn(0.0f, 1.0f);
+    for (size_t j = 0; j < N; ++j) {
+        const std::array<float, 3> nrm{randn(rng), randn(rng), randn(rng)};
+        mv.weights[j] = d3d_view_weights(nrm, mv.yaw, 8.0f);
+    }
+    const size_t total = N * 512;
+    Floats latents(total), base_out(total), front_uncond(total);
+    BenchStubRunner r_ref, r_new;
+    r_ref.pos.resize(total);
+    r_ref.neg.resize(total);
+    for (size_t k = 0; k < total; ++k) {
+        latents[k] = randn(rng);
+        base_out[k] = std::clamp(randn(rng), -1.0f, 1.0f);
+        front_uncond[k] = randn(rng);
+        r_ref.pos[k] = randn(rng);
+        r_ref.neg[k] = randn(rng);
+    }
+    r_new.pos = r_ref.pos;
+    r_new.neg = r_ref.neg;
+
+    const float zero = 0.0f;
+    std::printf("CPU benchmark: N=%zu grid=%d steps=%d views=4 iters=%d\n", N, grid, steps, iters);
+
+    for (bool shared : {false, true}) {
+        mv.shared_uncond = shared;
+        std::vector<double> t_old, t_new;
+        Floats check_old(total), check_new(total);
+
+        for (int it = -1; it < iters; ++it) {
+            Floats out = base_out;
+            int nf = 0;
+            const auto a0 = std::chrono::steady_clock::now();
+            for (int s = 0; s < steps; ++s) {
+                blend_views_ref(r_ref, p, mv, latents, float(s) / steps, &zero, front_uncond, out, nf);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
+            if (it == 0) check_old = out;
+            if (it >= 0) t_old.push_back(ms);
+        }
+
+        for (int it = -1; it < iters; ++it) {
+            Floats out = base_out;
+            int nf = 0;
+            const auto b0 = std::chrono::steady_clock::now();
+            auto scratch = prepare_multiview(p, mv);
+            for (int s = 0; s < steps; ++s) {
+                blend_views(r_new, p, mv, scratch, latents, float(s) / steps, &zero, front_uncond, out, nf);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count();
+            if (it == 0) check_new = out;
+            if (it >= 0) t_new.push_back(ms);
+        }
+
+        CHECK(std::memcmp(check_old.data(), check_new.data(), total * sizeof(float)) == 0);
+        const double mo = median_ms(t_old), mn = median_ms(t_new);
+        std::printf("  blend_views (shared_uncond=%d): old=%.2f ms (min=%.2f max=%.2f)  new=%.2f ms (min=%.2f max=%.2f)  speedup=%.2fx\n",
+                    (int)shared, mo, t_old.front(), t_old.back(), mn, t_new.front(), t_new.back(), mo / mn);
+    }
+
+    // Benchmark set_coords work (window partition x2 + RoPE table fill) across 1 initial + 4*steps view switches.
+    std::vector<std::vector<Coord>> view_coords(4);
+    for (int v = 0; v < 4; ++v) {
+        view_coords[v].resize(N);
+        for (size_t j = 0; j < N; ++j) view_coords[v][j] = rotate_coord(mv.coords[j], grid, mv.yaw[v]);
+    }
+    std::vector<double> sc_old, sc_new;
+    D3DWindowPartition ref_w0, ref_w1, new_w0, new_w1;
+    Floats ref_cos, ref_sin, new_cos, new_sin;
+    for (int it = -1; it < iters; ++it) {
+        const auto a0 = std::chrono::steady_clock::now();
+        ref_w0 = d3d_window_partition(view_coords[0], p.window_size, 0);
+        ref_w1 = d3d_window_partition(view_coords[0], p.window_size, p.shift_window);
+        rope_ref(view_coords[0], p.hidden_size, p.num_heads, ref_cos, ref_sin);
+        for (int s = 0; s < steps; ++s) {
+            for (int v : {1, 2, 3, 0}) {
+                ref_w0 = d3d_window_partition(view_coords[v], p.window_size, 0);
+                ref_w1 = d3d_window_partition(view_coords[v], p.window_size, p.shift_window);
+                rope_ref(view_coords[v], p.hidden_size, p.num_heads, ref_cos, ref_sin);
+            }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
+        if (it >= 0) sc_old.push_back(ms);
+    }
+    for (int it = -1; it < iters; ++it) {
+        D3DWindowCache cache;
+        D3DRopeTable rope;
+        const auto b0 = std::chrono::steady_clock::now();
+        cache.select(view_coords[0], p.window_size, p.shift_window, new_w0, new_w1);
+        rope.init(p.hidden_size, p.num_heads, grid);
+        rope.fill(view_coords[0], new_cos, new_sin);
+        for (int s = 0; s < steps; ++s) {
+            for (int v : {1, 2, 3, 0}) {
+                cache.select(view_coords[v], p.window_size, p.shift_window, new_w0, new_w1);
+                rope.fill(view_coords[v], new_cos, new_sin);
+            }
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count();
+        if (it >= 0) sc_new.push_back(ms);
+    }
+    CHECK(same_partition(ref_w0, new_w0) && same_partition(ref_w1, new_w1));
+    CHECK(std::memcmp(ref_cos.data(), new_cos.data(), ref_cos.size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(ref_sin.data(), new_sin.data(), ref_sin.size() * sizeof(float)) == 0);
+    const double so = median_ms(sc_old), sn = median_ms(sc_new);
+    std::printf("  set_coords_cpu (41 calls):      old=%.2f ms (min=%.2f max=%.2f)  new=%.2f ms (min=%.2f max=%.2f)  speedup=%.2fx\n",
+                so, sc_old.front(), sc_old.back(), sn, sc_new.front(), sc_new.back(), so / sn);
+
+    const size_t scratch_bytes = 3 * (N * sizeof(Coord) + 2 * 512 * sizeof(int)) + total * sizeof(float);
+    const size_t win_cache_bytes = 4 * (N * sizeof(Coord) + 4 * N * sizeof(int32_t));
+    const size_t rope_lut_bytes = 2 * (size_t)grid * (size_t)(p.hidden_size / p.num_heads / 6) * sizeof(float);
+    std::printf("  extra memory (N=%zu): coords+perms=%.2f MB (rotated=%.2f MB reused), win_cache=%.2f MB (0 on single-view), rope_lut=%.1f KB\n",
+                N,
+                (double)(3 * (N * sizeof(Coord) + 2 * 512 * sizeof(int))) / (1024.0 * 1024.0),
+                (double)(total * sizeof(float)) / (1024.0 * 1024.0),
+                (double)win_cache_bytes / (1024.0 * 1024.0),
+                (double)rope_lut_bytes / 1024.0);
+    (void)scratch_bytes;
+}
+
+int main(int argc, char** argv) {
     rotations();
     weights();
     arguments();
+    coord_cache_and_rope();
+    blend_equivalence();
     trajectory(10,"all",68);
     trajectory(10,"all",47,true);
     trajectory(15,nullptr,27);
@@ -256,5 +630,8 @@ int main() {
     trajectory(12,"mid",27);
     trajectory(15,"mid",30,true);
     trajectory(15,"8,10,12",45);
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        run_benchmark();
+    }
     std::puts("PASS");
 }

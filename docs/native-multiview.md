@@ -61,3 +61,13 @@ excess vertex fraction in the bottom 2% over 12%, and 0.05 per additional
 major component (at least 1% of faces, capped at 5000 faces). It does not
 clip geometry. Vertex density affects both penalties. Inspect the winner
 for thin parts and occluded errors before adopting the weights for a new subject.
+
+## CPU multiview overhead benchmark
+
+`trellis-test-d3dv3-mv --bench` runs bitwise equivalence checks and a reproducible
+CPU-only benchmark (synthetic `N=20000`, `grid=64`, 10 steps, 4 views) comparing
+the previous per-step Direct3D multiview prep against the cached implementation:
+precomputed rotated patch coordinates and `8^3` voxel permutations with a reused
+`rotated` buffer, bounded 4-frame window partition caching (zero cached copies on
+single-view runs), and a 1D RoPE trig lookup table. It excludes neural forward
+passes and device transfers.
