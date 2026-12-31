@@ -96,6 +96,7 @@ add_library(trellis_core STATIC
   src/flow_runner.cpp
   src/multiview.cpp
   src/mv_projection.cpp
+  src/mesh_quality.cpp
   src/mesh_io.cpp
   src/mesh_voxelize.cpp
   src/ss_decoder.cpp
@@ -127,7 +128,7 @@ add_library(trellis_core STATIC
   src/quad_component_cover.cpp
 )
 target_include_directories(trellis_core PUBLIC include ${GGML_DIR}/include ${CMAKE_SOURCE_DIR}/thirdparty/cgltf ${CMAKE_SOURCE_DIR}/thirdparty/stb ${CMAKE_SOURCE_DIR}/thirdparty/xatlas ${CMAKE_SOURCE_DIR}/thirdparty/meshoptimizer ${CMAKE_SOURCE_DIR}/thirdparty/fqms)
-target_compile_definitions(trellis_core PRIVATE TRELLIS_GIT_COMMIT="${TRELLIS_GIT_COMMIT}" TRELLIS_GIT_DIRTY=${TRELLIS_GIT_DIRTY} TRELLIS_BUILD_TIMESTAMP="${TRELLIS_BUILD_TIMESTAMP_UTC}" TRELLIS_APP_VERSION="${TRELLIS_APP_VERSION}")
+set_property(SOURCE src/mesh_glb.cpp APPEND PROPERTY COMPILE_DEFINITIONS TRELLIS_GIT_COMMIT="${TRELLIS_GIT_COMMIT}" TRELLIS_GIT_DIRTY=${TRELLIS_GIT_DIRTY} TRELLIS_BUILD_TIMESTAMP="${TRELLIS_BUILD_TIMESTAMP_UTC}" TRELLIS_APP_VERSION="${TRELLIS_APP_VERSION}")
 target_link_libraries(trellis_core PUBLIC ggml ggml-base ggml-cpu)
 # The voxeliser mirrors o-voxel's float arithmetic; FMA contraction (GCC's default on aarch64)
 # flips borderline triangle/box tests and moves dual vertices. Keep it off for portable results.

@@ -169,6 +169,12 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         error = "Pixal3D multi-view requires --mv-stages ss (default all also uses SS only)";
         return false;
     }
+    if (p.rank_only || !p.coarse_candidates.empty()) {
+        if (!direct3d || p.coarse_candidates.empty() || !p.coarse_mesh.empty() || v.size()!=4 || p.bg_only) {
+            error="use --coarse-candidate with Direct3D and four views, without --coarse-mesh";
+            return false;
+        }
+    }
     if (p.mv_texture) {
         if ((!direct3d && p.texture_mesh.empty()) || !p.texture || p.bg_only || !p.xatlas ||
             p.retopo || !p.dump_post.empty() || p.front_axis != "-y" || p.yaw_offset != 0) {
@@ -284,6 +290,8 @@ void print_usage(const char* argv0, bool server) {
         "      --texture-mesh PATH texture an existing mesh (.glb/.gltf/.obj/.ply) from the input\n"
         "                          image using TRELLIS.2 shape_enc + tex_flow + tex_dec\n"
         "      --direct3d          alias for --model direct3d\n"
+        "      --coarse-candidate PATH  rank coarse inputs against four views (repeatable)\n"
+        "      --rank-only         print ranking and exit before inference\n"
         "      --coarse-mesh PATH  coarse input mesh (.glb/.gltf/.obj/.ply) for Direct3D-V3\n"
         "                          (if omitted, TRELLIS.2 Stage-1 generates one automatically)\n"
         "      --geom-image PATH   separate image for Direct3D-V3 geometry conditioning\n"
@@ -496,6 +504,12 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         }
         else if (a == "--texture-mesh")         { const char* v = need(a.c_str()); if (!v) return false; p.texture_mesh = v; }
         else if (a == "--direct3d")             { p.family = ModelFamily::Direct3D; p.direct3d = true; }
+        else if (a == "--coarse-candidate") {
+            const char* v=need(a.c_str());
+            if (!v || !*v) return false;
+            p.coarse_candidates.emplace_back(v);
+        }
+        else if (a == "--rank-only") p.rank_only=true;
         else if (a == "--coarse-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.coarse_mesh = v; }
         else if (a == "--geom-image")           { const char* v = need(a.c_str()); if (!v) return false; p.geom_image = v; }
         else if (a == "--d3d-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_steps) || p.d3d_steps <= 0) return false; }

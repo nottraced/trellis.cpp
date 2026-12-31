@@ -90,6 +90,7 @@ void decimate_qem(const std::vector<float>& verts, int V, const std::vector<int3
 // frac*(largest component's). Removes decode floaters + spurious ground fragments (which
 // shatter our mesh into 50+ pieces) while keeping legitimately large secondary shells
 // (a hollow vase's inner+outer surface). In place; returns the number of components dropped.
+int major_component_count(int V, const std::vector<int32_t>& faces);
 int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces, float frac = 0.02f);
 
 // Fill small boundary loops (holes) with a centroid fan, port of CuMesh fill_holes

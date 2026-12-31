@@ -145,6 +145,11 @@ static void arguments() {
         TrellisParams invalid;
         CHECK(!cli(args, invalid));
     }
+    TrellisParams rank, rank_bad;
+    CHECK(cli({"test","--direct3d","f","--view","b:180","--view","r:90","--view","l:270",
+               "--coarse-candidate","m","--coarse-candidate","n","--rank-only"},rank));
+    CHECK(rank.rank_only && rank.coarse_candidates.size()==2);
+    CHECK(!cli({"test","--direct3d","f","--rank-only"},rank_bad));
     TrellisParams paint, invalid_paint, invalid_power;
     CHECK(cli({"test","f","--texture-mesh","m","--view","b:180","--mv-texture","project"},paint));
     CHECK(!cli({"test","f","--texture-mesh","m","--view","b:180"},invalid_paint));

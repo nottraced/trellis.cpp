@@ -543,6 +543,26 @@ void decimate_simplify(const std::vector<float>& verts, int V, const std::vector
     fflush(stdout);
 }
 
+static std::vector<int> component_counts(int V, const std::vector<int32_t>& faces, std::vector<int>& par) {
+    const size_t F=faces.size()/3;
+    par.resize(V);
+    for (int i = 0; i < V; ++i) par[i] = i;
+    auto find = [&](int x) { while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+    auto uni  = [&](int a, int b) { int ra = find(a), rb = find(b); if (ra != rb) par[ra] = rb; };
+    for (size_t f = 0; f < F; ++f) { uni(faces[3*f], faces[3*f+1]); uni(faces[3*f+1], faces[3*f+2]); }
+    std::vector<int> fc((size_t)V, 0);
+    for (size_t f = 0; f < F; ++f) fc[(size_t)find(faces[3*f])]++;
+    for (int i=0; i<V; ++i) par[i]=find(i);
+    return fc;
+}
+
+int major_component_count(int V, const std::vector<int32_t>& faces) {
+    std::vector<int> parent;
+    const auto counts=component_counts(V,faces,parent);
+    const int threshold=std::max(1,std::min(5000,int(faces.size()/300)));
+    return int(std::count_if(counts.begin(),counts.end(),[&](int n){return n>=threshold;}));
+}
+
 // Drop connected components (shared-vertex face adjacency) whose face count is below
 // frac*(largest component's face count). Removes the decode floaters and spurious
 // ground-plane fragments that shatter our mesh into 50+ pieces while keeping legitimately
@@ -553,13 +573,8 @@ int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces
     const int V = (int)verts.size() / 3;
     const size_t F = faces.size() / 3;
     if (V == 0 || F == 0) return 0;
-    std::vector<int> par((size_t)V);
-    for (int i = 0; i < V; ++i) par[i] = i;
-    auto find = [&](int x) { while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; } return x; };
-    auto uni  = [&](int a, int b) { int ra = find(a), rb = find(b); if (ra != rb) par[ra] = rb; };
-    for (size_t f = 0; f < F; ++f) { uni(faces[3*f], faces[3*f+1]); uni(faces[3*f+1], faces[3*f+2]); }
-    std::vector<int> fc((size_t)V, 0);
-    for (size_t f = 0; f < F; ++f) fc[(size_t)find(faces[3*f])]++;
+    std::vector<int> parent;
+    const auto fc=component_counts(V,faces,parent);
     int maxfc = 0;
     for (int c : fc) if (c > maxfc) maxfc = c;
     const int thresh = (int)(frac * maxfc);
@@ -568,7 +583,7 @@ int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces
     if (dropped == 0) return 0;
     std::vector<int32_t> kf; kf.reserve(faces.size());
     for (size_t f = 0; f < F; ++f)
-        if (fc[(size_t)find(faces[3*f])] >= thresh)
+        if (fc[(size_t)parent[faces[3*f]]] >= thresh)
             for (int k = 0; k < 3; ++k) kf.push_back(faces[3*f + k]);
     std::vector<int> remap((size_t)V, -1);
     std::vector<float> nv; nv.reserve(verts.size());

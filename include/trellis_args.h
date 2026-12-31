@@ -162,6 +162,8 @@ struct TrellisParams {
     bool mv_materials = false;
     float mv_texture_power = 8;
     ZBufMode d3d_mv_zbuf = ZBufMode::Environment;
+    std::vector<std::string> coarse_candidates;
+    bool rank_only = false;
     std::string coarse_mesh;         // optional coarse mesh for Direct3D-V3 (else TRELLIS.2 Stage-1)
     std::string geom_image;          // optional separate image for Direct3D-V3 geometry conditioning
     int   d3d_steps      = 10;       // Direct3D-V3 flow-matching steps (default 10)

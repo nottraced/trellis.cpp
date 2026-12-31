@@ -11,6 +11,7 @@
 #include "flow_runner.h"
 #include "multiview.h"
 #include "mesh_io.h"
+#include "mesh_quality.h"
 #include "mesh_voxelize.h"
 #include "shape_encoder.h"
 #include "direct3d_geom.h"
@@ -1234,6 +1235,11 @@ int trellis_run(const trellis::TrellisParams& settings) {
             fprintf(stderr, "[trellis] %s\n", err.c_str());
             return 1;
         }
+    }
+    if (!cfg.coarse_candidates.empty()) {
+        cfg.coarse_mesh=trellis::rank_meshes(cfg.coarse_candidates,views);
+        if (cfg.rank_only) return 0;
+        cfg.coarse_candidates.clear();
     }
     if (!cfg.texture_models.empty()) {
         // Fail before the expensive geometry pass if the separate PBR bundle is incomplete.

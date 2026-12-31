@@ -49,3 +49,15 @@ when a strongly colored non-front reference disagrees. RGB cannot uniquely ident
 a material. This can suppress real colored metals or make glass too rough.
 Leave it disabled for the control run and compare under changing illumination.
 The normal map and opacity are untouched in both modes.
+
+## Score existing Stage 1 candidates
+
+Replace --coarse-mesh with repeated `--coarse-candidate candidate.glb` arguments.
+Supply all four cardinal views. Use --rank-only for a CPU-only check without
+weights. Omit it to refine the winner. Equal scores retain the first candidate.
+The current heuristic combines mean and minimum silhouette IoU (40/60) and
+subtracts 0.25 times the fraction of vertices outside the visual hull, the
+excess vertex fraction in the bottom 2% over 12%, and 0.05 per additional
+major component (at least 1% of faces, capped at 5000 faces). It does not
+clip geometry. Vertex density affects both penalties. Inspect the winner
+for thin parts and occluded errors before adopting the weights for a new subject.
