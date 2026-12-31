@@ -109,6 +109,7 @@ add_library(trellis_core STATIC
   src/shape_encoder.cpp
   src/direct3d_geom.cpp
   src/direct3d_dit.cpp
+  src/hy2mv_dit.cpp
   src/dual_grid.cpp
   src/preprocess.cpp
   src/uv_bake.cpp
@@ -501,6 +502,10 @@ set_target_properties(trellis-test-d3dv3-attn PROPERTIES BUILD_RPATH "${GGML_RPA
 add_executable(trellis-test-d3dv3-dit src/test_d3dv3_dit.cpp)
 target_link_libraries(trellis-test-d3dv3-dit PRIVATE trellis_core)
 set_target_properties(trellis-test-d3dv3-dit PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-hy2mv-dit src/test_hy2mv_dit.cpp)
+target_link_libraries(trellis-test-hy2mv-dit PRIVATE trellis_core)
+set_target_properties(trellis-test-hy2mv-dit PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-d3dv3-geom src/test_d3dv3_geom.cpp)
 target_link_libraries(trellis-test-d3dv3-geom PRIVATE trellis_core)
