@@ -22,6 +22,7 @@
 #include "dual_grid.h"
 #include "mesh_glb.h"
 #include "uv_bake.h"
+#include "mv_projection.h"
 #include "post_log.h"
 #include "tri_bvh.h"
 #include "remesh_dc.h"
@@ -558,8 +559,18 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
         trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh, mesh.verts.data(), mesh.faces.data(), cfg.project_pbr};
         const std::vector<float> no_vp;
+        trellis::MvTexture projection;
+        if (cfg.mv_texture) {
+            std::vector<trellis::ViewSpec> rgb;
+            std::string err;
+            if (!trellis::resolve_views(cfg, rgb, err)) throw std::runtime_error(err);
+            projection.views = trellis::project_views(rgb, dv, df);
+            projection.power = cfg.mv_texture_power;
+        }
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
-                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv, cfg.uv_pad);
+                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv, cfg.uv_pad,
+                                                         cfg.mv_texture ? &projection : nullptr);
+        if (cfg.mv_texture && !bm.ok()) throw std::runtime_error("multiview UV bake failed");
         if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox, nsp);
         dt_uv = now() - pts; pts = now();
         if (bm.ok()) {
@@ -1250,7 +1261,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
             if (!cfg.gsh_explicit) cfg.gsh = 1.0f;
         }
         printf("[mv] Pixal3D SS averages %d views, shape and texture use view 0\n", V);
-    } else if (V > 1 && !cfg.direct3d && cfg.family != trellis::ModelFamily::Direct3D) {
+    } else if (V > 1 && cfg.texture_mesh.empty() && !cfg.direct3d && cfg.family != trellis::ModelFamily::Direct3D) {
         printf("[mv] %d views, front-axis %s, tau %.2f, yaw offset %.1f, stages%s%s%s\n", V,
                trellis::front_axis_name(blend.front), blend.temperature, blend.yaw_offset,
                (mv_on(1) && cfg.refine_mesh.empty()) ? " ss" : "", mv_on(2) ? " shape" : "", mv_on(4) ? " tex" : "");

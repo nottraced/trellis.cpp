@@ -95,6 +95,7 @@ add_library(trellis_core STATIC
   src/dit.cpp
   src/flow_runner.cpp
   src/multiview.cpp
+  src/mv_projection.cpp
   src/mesh_io.cpp
   src/mesh_voxelize.cpp
   src/ss_decoder.cpp
@@ -503,6 +504,9 @@ set_target_properties(trellis-test-d3dv3-dit PROPERTIES BUILD_RPATH "${GGML_RPAT
 add_executable(trellis-test-d3dv3-geom src/test_d3dv3_geom.cpp)
 target_link_libraries(trellis-test-d3dv3-geom PRIVATE trellis_core)
 set_target_properties(trellis-test-d3dv3-geom PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-mv-projection src/test_mv_projection.cpp)
+target_link_libraries(trellis-test-mv-projection PRIVATE trellis_core)
 
 add_executable(trellis-test-multiview src/test_multiview.cpp src/trellis_args.cpp)
 target_link_libraries(trellis-test-multiview PRIVATE trellis_core)

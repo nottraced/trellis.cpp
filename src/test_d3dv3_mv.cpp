@@ -145,6 +145,10 @@ static void arguments() {
         TrellisParams invalid;
         CHECK(!cli(args, invalid));
     }
+    TrellisParams paint, invalid_paint, invalid_power;
+    CHECK(cli({"test","f","--texture-mesh","m","--view","b:180","--mv-texture","project"},paint));
+    CHECK(!cli({"test","f","--texture-mesh","m","--view","b:180"},invalid_paint));
+    CHECK(!cli({"test","f","--mv-texture-power","2"},invalid_power));
     TrellisParams single, multi, pair;
     CHECK(cli({"test","--model","direct3d","front.png"},single));
     CHECK(single.image == "front.png" && single.views.empty() && single.d3d_steps == 10 &&

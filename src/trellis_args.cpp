@@ -1,4 +1,5 @@
 #include "trellis_args.h"
+#include "mv_projection.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -168,7 +169,15 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         error = "Pixal3D multi-view requires --mv-stages ss (default all also uses SS only)";
         return false;
     }
-    if (!p.texture_mesh.empty() && (v.size() > 1 || !p.refine_mesh.empty())) {
+    if (p.mv_texture) {
+        if ((!direct3d && p.texture_mesh.empty()) || !p.texture || p.bg_only || !p.xatlas ||
+            p.retopo || !p.dump_post.empty() || p.front_axis != "-y" || p.yaw_offset != 0) {
+            error = "--mv-texture project requires textured Direct3D or --texture-mesh with standard UV and axes";
+            return false;
+        }
+        if (!valid_projection_views(v,error)) return false;
+    }
+    if (!p.texture_mesh.empty() && ((v.size() > 1 && !p.mv_texture) || !p.refine_mesh.empty())) {
         error = "--texture-mesh requires a single image and cannot be combined with --refine-mesh";
         return false;
     }
@@ -267,6 +276,8 @@ void print_usage(const char* argv0, bool server) {
         "                          to run. pixal3d swaps DINOv3 cross-attention for view-aligned\n"
         "                          projection; direct3d runs Direct3D-V3 sparse surface refinement\n"
         "                          (paired with TRELLIS.2 PBR texturing unless --no-texture).\n"
+        "      --mv-texture project  blend 2-4 aligned RGB views into the PBR bake\n"
+        "      --mv-texture-power P  positive texture cosine exponent (default 8)\n"
         "      --texture-models DIR  independent GGUF directory for mesh PBR (default --models)\n"
         "      --remesh-res N      mesh PBR remesh grid, independent of geometry (512 or 1024)\n"
         "      --texture-mesh PATH texture an existing mesh (.glb/.gltf/.obj/.ply) from the input\n"
@@ -382,7 +393,7 @@ void print_usage(const char* argv0, bool server) {
 bool parse_args(int argc, char** argv, TrellisParams& p) {
     int positional = 0;
     const char* mv_steps = nullptr;
-    bool mv_power_set = false;
+    bool mv_power_set = false, texture_power_set = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -446,6 +457,16 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   else if (std::strcmp(v, "pixal3d") == 0)  { p.family = ModelFamily::Pixal3D;  p.direct3d = false; }
                                                   else if (std::strcmp(v, "direct3d") == 0) { p.family = ModelFamily::Direct3D; p.direct3d = true;  }
                                                   else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d|direct3d)\n", v); return false; } }
+        else if (a == "--mv-texture") {
+            const char* v = need(a.c_str());
+            if (!v || std::strcmp(v,"project")) return false;
+            p.mv_texture = true;
+        }
+        else if (a == "--mv-texture-power") {
+            const char* v = need(a.c_str());
+            if (!v || !parse_projection_power(v,p.mv_texture_power)) return false;
+            texture_power_set=true;
+        }
         else if (a == "--texture-models") {
             const char* v = need(a.c_str());
             if (!v || !*v) return false;
@@ -592,6 +613,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (positional == 0)               { p.image  = a; positional = 1; }
         else if (positional == 1)               { p.output = a; positional = 2; }
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
+    }
+    if (texture_power_set && !p.mv_texture) {
+        fprintf(stderr, "[trellis] --mv-texture-power requires --mv-texture project\n");
+        return false;
     }
     if (mv_steps && !parse_d3d_mv_steps(mv_steps, p.d3d_steps, p.d3d_mv_steps)) {
         fprintf(stderr, "[trellis] --d3d-mv-steps expects last, mid, all or unique indices in [0,%d] separated by commas\n",

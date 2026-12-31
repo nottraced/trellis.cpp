@@ -22,3 +22,21 @@ The z-buffer flag overrides TRELLIS_D3D_MV_ZBUF for this run only. Existing
 resolution and tolerance environment variables still apply. Use --no-texture
 without the two PBR overrides for a reusable clay mesh. Run --texture-mesh
 separately when iterating on PBR. Do not combine --texture-mesh with --model direct3d.
+
+## Projected texture
+
+Append `--mv-texture project` to the combined command, or pass the same four
+`--view` arguments with `--texture-mesh clay.glb` and the SMD bundle.
+Use aligned white-background RGB or RGBA views on the same canvas. All views
+must be RGB references even if the front geometry uses a separate --geom-image.
+The neural flow still sees the front view. The optional projected bake uses a
+common height and baseline, horizontal silhouette registration and per-pixel
+depth tests on the final triangles. It combines source RGB in linear light.
+`--mv-texture-power 8` adjusts the cosine weight. Occluded and grazing surfaces
+retain the neural sample. Base color only by default. Check diagonal views for
+misregistration and baked lighting. Only the standard UV path supports this.
+
+Set TRELLIS_DUMP_POST to a local filename during the original textured run to
+save the raw input to postprocessing. Iterate without neural inference using
+`post-replay input.post out.glb --mv-texture project --view front.png:0 --view back.png:180`.
+Supply the same remesh, atlas, normal map and face settings to compare results.

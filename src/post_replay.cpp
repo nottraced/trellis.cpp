@@ -13,6 +13,7 @@
 //               [--quad-repair-source original.post]
 //               [--quad-source-cover-output selected.obj]
 #include "uv_bake.h"
+#include "mv_projection.h"
 #include "tri_bvh.h"
 #include "remesh_dc.h"
 #include "mesh_glb.h"
@@ -69,8 +70,12 @@ static void audit(const char* tag, const std::vector<int32_t>& faces) {
 
 int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: post-replay <dump.bin|triangles.obj> <out.glb> [opts] [--dump-geometry mesh.obj]\n"
+                                    "  --mv-texture project --view IMAGE:AZ (repeat) [--mv-texture-power P]\n"
                                     "  --band N (default 1 up to 1024, else res/512), --uv-pad N (0..8, default 0)\n"
                                     "  --[no-]project-pbr (on with snap), --[no-]dense-uv (on)\n"); return 1; }
+    std::vector<trellis::ViewSpec> views;
+    trellis::MvTexture projection;
+    bool use_mv=false, power_set=false;
     const char* dump = argv[1];
     const char* out = argv[2];
     const char* geometry_dump = nullptr;
@@ -94,7 +99,24 @@ int main(int argc, char** argv) {
     int faces_target = 300000, atlas = 2048, decim = -1, geometry_res = 0;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--box-uv") boxuv = true;
+        if (a == "--view" && i+1 < argc) {
+            trellis::ViewSpec spec;
+            std::string error;
+            if (!trellis::parse_view_spec(argv[++i],spec,error)) {
+                fprintf(stderr,"%s\n",error.c_str());
+                return 2;
+            }
+            views.push_back(spec);
+        }
+        else if (a == "--mv-texture" && i+1 < argc) {
+            if (std::string(argv[++i])!="project") return 2;
+            use_mv=true;
+        }
+        else if (a == "--mv-texture-power" && i+1 < argc) {
+            if (!trellis::parse_projection_power(argv[++i],projection.power)) return 2;
+            power_set=true;
+        }
+        else if (a == "--box-uv") boxuv = true;
         else if (a == "--project-pbr") project_pbr = true;
         else if (a == "--no-project-pbr") project_pbr = false;
         else if (a == "--dense-uv") dense_uv = true;
@@ -164,6 +186,12 @@ int main(int argc, char** argv) {
         else if (a == "--quad-repair-source" && i+1 < argc) quad_repair_source = argv[++i];
         else if (a == "--quad-source-cover-output" && i+1 < argc) quad_source_cover_dump = argv[++i];
         else { fprintf(stderr, "unknown or incomplete option: %s\n", a.c_str()); return 1; }
+    }
+    std::string view_error;
+    if ((!use_mv && power_set) || use_mv != !views.empty() || (use_mv && (boxuv || !do_bake ||
+        !trellis::valid_projection_views(views,view_error)))) {
+        fprintf(stderr,"use --mv-texture project with 2-4 --view images and standard UV bake: %s\n",view_error.c_str());
+        return 2;
     }
     if ((quad_refine_dump && !quad_match_dump) ||
         ((quad_refine_forced || quad_refine_seed || quad_refine_qualified) && !quad_refine_dump)) {
@@ -571,10 +599,15 @@ int main(int argc, char** argv) {
     VoxelPbr vox{&coords, &pbr6, res, do_snap ? &bvh : nullptr,
                  do_snap ? verts.data() : nullptr, do_snap ? faces.data() : nullptr, project_pbr.value_or(do_snap)};
     const std::vector<float> no_vp;
+    if (use_mv) {
+        try { projection.views=trellis::project_views(views,dv,df); }
+        catch (const std::exception& e) { fprintf(stderr,"%s\n",e.what()); return 1; }
+    }
     trellis::BakedMesh bm = boxuv
         ? trellis::uv_box_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc)
-        : trellis::uv_bake(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc, dense_uv, uv_pad);
-    if (!boxuv && !bm.ok())
+        : trellis::uv_bake(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc, dense_uv, uv_pad,
+                           use_mv ? &projection : nullptr);
+    if (!use_mv && !boxuv && !bm.ok())
         bm = trellis::uv_chart_project(dv, (int)dv.size()/3, df, (int)df.size()/3, no_vp, atlas, &vox, nsrc);
     printf("  [bake %.1fs]\n", now()-t);
     if (!bm.ok()) { fprintf(stderr, "bake failed\n"); return 1; }
