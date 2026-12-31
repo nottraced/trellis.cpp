@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -22,15 +21,15 @@ void load_image(OrthoView& v, const ViewSpec& spec) {
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> src(
         stbi_load(spec.image.c_str(), &w, &h, &channels, 4), stbi_image_free);
     if (!src) throw std::runtime_error("cannot decode " + spec.image);
-    v.rgba.assign(src.get(), src.get()+4*w*h);
+    const auto* rgba = src.get();
     v.quarter = int(spec.az_deg)/90;
     // Remove only border-connected white so that metal highlights survive.
     bool use_alpha = false;
-    for (int i=0; i<w*h; ++i) use_alpha |= v.rgba[4*i+3] < 128;
+    for (int i=0; i<w*h; ++i) use_alpha |= rgba[4*i+3] < 128;
     v.mask.assign(w*h, 1);
     std::vector<int> queue;
     auto visit = [&](int i) {
-        const auto* c = &v.rgba[4*i];
+        const auto* c = &rgba[4*i];
         if (v.mask[i] && (use_alpha ? c[3] < 128 : std::min({c[0],c[1],c[2]}) >= 242)) {
             v.mask[i] = 0;
             queue.push_back(i);
@@ -133,24 +132,16 @@ bool OrthoView::contains(const float* p, int margin) const {
     return false;
 }
 
-bool parse_projection_power(const char* value, float& power) {
-    char* end=nullptr;
-    float p=std::strtof(value,&end);
-    if (end==value || *end || !std::isfinite(p) || p<=0) return false;
-    power=p;
-    return true;
-}
-
 bool valid_projection_views(const std::vector<ViewSpec>& views, std::string& error) {
     bool seen[4]={};
     if (views.size()<2 || views.size()>4 || views.front().az_deg!=0) {
-        error="projection requires 2-4 cardinal views, front first";
+        error="expected 2-4 cardinal views, front first";
         return false;
     }
     for (auto& s : views) {
         const float a=s.az_deg;
         if (s.el_deg!=0 || (a!=0 && a!=90 && a!=180 && a!=270) || seen[int(a)/90]) {
-            error="projection requires unique horizontal views at 0/90/180/270";
+            error="expected unique horizontal views at 0/90/180/270";
             return false;
         }
         seen[int(a)/90]=true;
@@ -196,48 +187,4 @@ std::vector<OrthoView> project_views(const std::vector<ViewSpec>& views,
     return out;
 }
 
-bool MvTexture::blend(const float* p, const float* n, float* pbr) const {
-    if (!n) return false;
-    float sum=0, front=0, rgb[3]={};
-    for (auto& v : views) {
-        float cos=v.facing(n);
-        if (cos<=0.15f) continue;
-        auto q=v.project(p);
-        int x=int(std::round(q[0])), y=int(std::round(q[1]));
-        if (x<1 || y<1 || x>=v.width-1 || y>=v.height-1) continue;
-        int k=y*v.width+x;
-        if (!std::isfinite(v.depth[k]) || std::abs(v.depth[k]-q[2])>2.0f) continue;
-        if (!v.mask[k] || !v.mask[k-1] || !v.mask[k+1] ||
-            !v.mask[k-v.width] || !v.mask[k+v.width]) continue;
-        float w=std::pow(std::min(cos,1.f),power);
-        sum+=w;
-        if (v.quarter==0) front=w;
-        for (int c=0;c<3;++c) {
-            float s=v.rgba[4*k+c]/255.f;
-            rgb[c]+=w*(s<=.04045f ? s/12.92f : std::pow((s+.055f)/1.055f,2.4f));
-        }
-    }
-    if (sum<=1e-6f) return false;
-    const float confidence=std::min(1.f,sum*8);
-    auto chroma=[](const float* c) {
-        return std::max({c[0],c[1],c[2]}) - std::min({c[0],c[1],c[2]});
-    };
-    float prior_chroma=chroma(pbr);
-    for (int c=0;c<3;++c) {
-        const float linear=rgb[c]/sum;
-        const float srgb=linear<=.0031308f ? 12.92f*linear : 1.055f*std::pow(linear,1/2.4f)-.055f;
-        pbr[c]+=confidence*(srgb-pbr[c]);
-    }
-    // Optional heuristic for a specific failure mode: the front-only neural
-    // prior extended neutral metal into a strongly colored, unseen region.
-    // Avoid reclassifying the visible front or already colored metal.
-    if (correct_materials && pbr[3]>.5f) {
-        auto unit=[](float x){ return std::clamp(x,0.f,1.f); };
-        const float strength=confidence*(1-front/sum)*unit((pbr[3]-.5f)/.35f)
-            *unit((.14f-prior_chroma)/.1f)*unit((chroma(pbr)-.08f)/.17f);
-        pbr[3]+=strength*(.1f-pbr[3]);
-        pbr[4]+=strength*std::max(0.f,.8f-pbr[4]);
-    }
-    return true;
-}
 } // namespace trellis

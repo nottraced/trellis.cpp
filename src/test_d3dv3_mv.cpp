@@ -151,10 +151,28 @@ static void arguments() {
                "--coarse-candidate","m","--coarse-candidate","n","--rank-only"},rank));
     CHECK(rank.rank_only && rank.coarse_candidates.size()==2);
     CHECK(!cli({"test","--direct3d","f","--rank-only"},rank_bad));
-    TrellisParams paint, invalid_paint, invalid_power;
-    CHECK(cli({"test","f","--texture-mesh","m","--view","b:180","--mv-texture","project"},paint));
-    CHECK(!cli({"test","f","--texture-mesh","m","--view","b:180"},invalid_paint));
-    CHECK(!cli({"test","f","--mv-texture-power","2"},invalid_power));
+    TrellisParams paint, auto_paint, solo, full;
+    CHECK(cli({"test","f","--texture-mesh","m","--view","b:180","--mv-texture","flow"},paint));
+    CHECK(paint.require_mv_flow);
+    CHECK(cli({"test","f","--texture-mesh","m","--view","b:180"},auto_paint));
+    CHECK(cli({"test","f","--texture-mesh","m"},solo));
+    CHECK(cli({"test","--direct3d","--hy2mv-models","hy","f","--view","r:90","--view","b:180",
+               "--view","l:270","--mv-texture","flow","--texture-models","smd"},full));
+    CHECK(full.texture_stage().views.size() == 3 && full.texture_stage().image == "f");
+    for (auto args : std::vector<std::vector<std::string>>{
+        {"test","f","--texture-mesh","m","--view","b:180","--mv-texture","project"},
+        {"test","f","--direct3d","--view","b:180","--mv-texture","project"},
+        {"test","f","--texture-mesh","m","--view","b:180","--mv-texture-power","2"},
+        {"test","f","--direct3d","--view","b:180","--mv-materials","chroma"},
+        {"test","f","--texture-mesh","m","--mv-texture","flow"},
+        {"test","f","--direct3d","--view","b:180","--no-texture","--mv-texture","flow"},
+        {"test","f","--view","b:180","--mv-texture","flow"},
+        {"test","f","--texture-mesh","m","--view","b:45"},
+        {"test","f","--texture-mesh","m","--view","b:0"},
+        {"test","f","--texture-mesh","m","--view","b:180","--mv-stages","none"}}) {
+        TrellisParams invalid;
+        CHECK(!cli(args, invalid));
+    }
     TrellisParams single, multi, pair;
     CHECK(cli({"test","--model","direct3d","front.png"},single));
     CHECK(single.image == "front.png" && single.views.empty() && single.d3d_steps == 10 &&

@@ -1,7 +1,6 @@
 #include "post_log.h"
 #include "flat_u64_map.h"
 #include "uv_bake.h"
-#include "mv_projection.h"
 #include "voxel_pbr_sampler.h"
 #include "xatlas.h"
 #include "meshoptimizer.h"
@@ -1052,7 +1051,7 @@ BakedMesh uv_chart_project(const std::vector<float>& verts, int V, const std::ve
 
 BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
                   const std::vector<float>& pbr6, int texsize, const VoxelPbr* vox,
-                  const NormalSource* nsrc, bool dense_uv, int uv_pad, const MvTexture* projection) {
+                  const NormalSource* nsrc, bool dense_uv, int uv_pad) {
     BakedMesh out;
     std::unique_ptr<VoxSampler> vs;
     if (vox && vox->ok()) vs.reset(new VoxSampler(*vox));
@@ -1647,11 +1646,9 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                         const size_t t = (size_t)y * T + x;
                         float s[6], p[3];
                         bool have = false;
-                        if (vs || projection) {
+                        if (vs) {
                             for (int a = 0; a < 3; ++a)
                                 p[a] = w0*va[a] + w1*vb[a] + w2*vc[a];
-                        }
-                        if (vs) {
                             have = vs->sample(p, s, fn_ptr);
                         } else if (!pbr6.empty()) {
                             for (int k = 0; k < 6; ++k)
@@ -1659,7 +1656,6 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
                             have = true;
                         }
                         if (have) {
-                            if (projection) projection->blend(p, fn_ptr, s);
                             out.base[4*t+0]=u8(s[0]); out.base[4*t+1]=u8(s[1]); out.base[4*t+2]=u8(s[2]); out.base[4*t+3]=u8(s[5]);
                             out.mr[4*t+0]=0; out.mr[4*t+1]=u8(s[4]); out.mr[4*t+2]=u8(s[3]); out.mr[4*t+3]=255;
                             mask[t] = 1;

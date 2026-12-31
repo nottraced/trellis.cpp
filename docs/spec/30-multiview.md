@@ -11,6 +11,9 @@ Code: `include/multiview.h` / `src/multiview.cpp` (views, directions, weights),
 plumbing in `src/trellis_cli.cpp`, the CLI flags in `src/trellis_args.cpp`, multi-image
 `/generate` in `src/trellis-server.cpp`.
 
+For Direct3D and `--texture-mesh`, see [mesh texture flow](../native-multiview.md#stage-3-mesh-texture-flow).
+Those paths use visible surface samples in place of the positional weights below.
+
 ## Method
 
 For each view *i* (az θ, el φ in degrees, `--yaw-offset` added to θ):
@@ -40,8 +43,8 @@ Blended stages (`--mv-stages`, default all):
 
 Each view is preprocessed independently: auto/threshold/BiRefNet matte with bbox crop, then
 DINOv3 at 512 (and 1024 for the cascade). BiRefNet and DINOv3 are each loaded once and looped
-over the views. Peak VRAM is unchanged from single-view: one `DitRunner` graph serves every view
-and only the cond tensor is re-uploaded. Each view adds 4.2 MB (512) + 16.8 MB (1024) of host
+over the views. One `DitRunner` graph serves every view. Archiving cross-attention K/V for multiple
+conditions can increase peak VRAM. Each view adds 4.2 MB (512) + 16.8 MB (1024) of host
 memory.
 
 ## Axis convention

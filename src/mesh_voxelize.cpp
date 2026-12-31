@@ -195,7 +195,8 @@ static Q4 plane_qef(const float* v0, const float* v1, const float* v2, float n_o
 
 DualGrid mesh_to_flexible_dual_grid(const float* verts, int64_t V, const int32_t* faces, int64_t F,
                                     int grid, bool coords_only, float face_weight,
-                                    float boundary_weight, float regularization_weight) {
+                                    float boundary_weight, float regularization_weight,
+                                    SurfaceVisibility* visibility) {
     if (grid <= 0 || grid > (1 << 20)) throw std::runtime_error("mesh_to_flexible_dual_grid: bad grid");
     // The Python wrapper: aabb [-0.5, 0.5]^3, vertices - aabb_min, voxel_size = (max-min)/grid.
     const float vs = 1.0f / (float)grid;
@@ -207,11 +208,14 @@ DualGrid mesh_to_flexible_dual_grid(const float* verts, int64_t V, const int32_t
     for (int64_t i = 0; i < F * 3; ++i)
         if (faces[i] < 0 || faces[i] >= V) throw std::runtime_error("mesh_to_flexible_dual_grid: face index out of range");
 
+    if (visibility) {
+        for (auto& hits : visibility->hits) hits.assign((size_t)grid * grid, {});
+    }
     // ---- intersect_qef: three scan-line sweeps ----
     const Q4 Qzero{};
     for (int64_t f = 0; f < F; ++f) {
         const float* tri[3] = { &sv[(size_t)faces[f * 3] * 3], &sv[(size_t)faces[f * 3 + 1] * 3], &sv[(size_t)faces[f * 3 + 2] * 3] };
-        const Q4 Q = acc.qef ? plane_qef(tri[0], tri[1], tri[2], nullptr) : Qzero;
+        const Q4 Q = (acc.qef || visibility) ? plane_qef(tri[0], tri[1], tri[2], nullptr) : Qzero;
         for (int ax2 = 0; ax2 < 3; ++ax2) {
             const int ax0 = (ax2 + 1) % 3, ax1 = (ax2 + 2) % 3;
             // (x, y, z) = (ax0, ax1, ax2), sorted by y
@@ -241,7 +245,18 @@ DualGrid mesh_to_flexible_dual_grid(const float* verts, int64_t V, const int32_t
                                 std::array<int,3> c;
                                 c[ax0] = x_idx + dx; c[ax1] = y_idx + dy; c[ax2] = z_idx;
                                 const uint32_t i = acc.touch(c, ip, Q);
-                                if (dx == 0 && dy == 0) acc.inter[i][ax2] = 1;
+                                if (dx || dy) continue;
+                                acc.inter[i][ax2] = 1;
+                                if (visibility && ax2 < 2) {
+                                    // Save both ends of this ray. The plane QEF diagonal
+                                    // is n_axis^2, invariant to reversed triangle winding.
+                                    const size_t ray = (size_t)y_idx * grid + x_idx;
+                                    const SurfaceVisibility::Hit hit{(int)i, (float)z, Q.m[5 * ax2]};
+                                    auto& low = visibility->hits[ax2 == 0 ? 3 : 0][ray];
+                                    auto& high = visibility->hits[ax2 == 0 ? 1 : 2][ray];
+                                    if (low.voxel < 0 || hit.depth < low.depth) low = hit;
+                                    if (high.voxel < 0 || hit.depth > high.depth) high = hit;
+                                }
                             }
                     }
                 }

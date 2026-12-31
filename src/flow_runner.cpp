@@ -133,7 +133,7 @@ DitRunner::DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
                      const std::vector<float>& rcos, const std::vector<float>& rsin)
     : m_(m), p_(p), N_(N), Lc_(n_cond) {
     const char* disable = std::getenv("TRELLIS_NO_KV_CACHE");
-    const bool cache = !m.sched && !(disable && *disable && *disable != '0');
+    const bool cache = p.cache_cross_kv && !m.sched && !(disable && *disable && *disable != '0');
     const char* no_neg = std::getenv("TRELLIS_NO_CONST_NEG");
     // Short contexts already use exact SDPA even when FA is enabled.
     p_.allow_const_neg = p.allow_const_neg && !p.proj_mode && !m.sched &&

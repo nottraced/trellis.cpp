@@ -5,6 +5,7 @@
 #include "trellis_debug.h"
 #include "trellis_sched.h"
 #include "preprocess.h"
+#include "texture_flow.h"
 #include "birefnet.h"   // BirefnetAllocError: the GPU->CPU->threshold fallback keys on it
 #include "dinov3.h"
 #include "pixal3d.h"
@@ -24,7 +25,6 @@
 #include "dual_grid.h"
 #include "mesh_glb.h"
 #include "uv_bake.h"
-#include "mv_projection.h"
 #include "post_log.h"
 #include "tri_bvh.h"
 #include "remesh_dc.h"
@@ -561,19 +561,8 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
         trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh, mesh.verts.data(), mesh.faces.data(), cfg.project_pbr};
         const std::vector<float> no_vp;
-        trellis::MvTexture projection;
-        if (cfg.mv_texture) {
-            std::vector<trellis::ViewSpec> rgb;
-            std::string err;
-            if (!trellis::resolve_views(cfg, rgb, err)) throw std::runtime_error(err);
-            projection.views = trellis::project_views(rgb, dv, df);
-            projection.power = cfg.mv_texture_power;
-            projection.correct_materials = cfg.mv_materials;
-        }
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
-                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv, cfg.uv_pad,
-                                                         cfg.mv_texture ? &projection : nullptr);
-        if (cfg.mv_texture && !bm.ok()) throw std::runtime_error("multiview UV bake failed");
+                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv, cfg.uv_pad);
         if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox, nsp);
         dt_uv = now() - pts; pts = now();
         if (bm.ok()) {
@@ -640,10 +629,25 @@ static int export_textured_mesh(trellis::Mesh& mesh,
     return 0;
 }
 
+struct RgbCutout {
+    vector<unsigned char> pixels;
+    int side = 0;
+};
+
+static vector<RgbCutout> mesh_cutouts(const vector<trellis::ViewSpec>& views,
+                                       const trellis::TrellisParams& cfg, bool bg_on_cpu) {
+    vector<RgbCutout> rgb(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        rgb[i].pixels = make_cutout(views[i].image, cfg.models, cfg.gpu, cfg.birefnet, bg_on_cpu, rgb[i].side);
+        if (rgb[i].pixels.empty()) throw std::runtime_error("cannot preprocess RGB view " + views[i].image);
+    }
+    return rgb;
+}
+
 // Texture an arbitrary normalized Z-up mesh in [-0.5, 0.5]^3 using TRELLIS.2's
 // shape_enc + tex_flow + tex_dec pipeline, then hand off to export_textured_mesh.
 static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trellis::TrellisParams& cfg,
-                                  const std::vector<unsigned char>& cutout, int cut_sz,
+                                  const vector<trellis::ViewSpec>& views, const vector<RgbCutout>& rgb,
                                   const std::filesystem::path& retopo_driver,
                                   const std::filesystem::path& retopo_run,
                                   uint32_t run_seed, double t0) {
@@ -664,10 +668,15 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
     int tex_res = cfg.tex_res > 0 ? cfg.tex_res : (cfg.hr_res >= 1024 ? 1024 : 512);
     if (tex_res != 512 && tex_res != 1024) tex_res = 512;
 
+    const bool multi = views.size() > 1;
     auto encode_and_decode_pbr = [&](int tres, trellis::ShapeLatent& out_enc, std::vector<float>& out_pbr) -> bool {
         printf("[tex 1/4] voxelize mesh to flexible dual grid @res%d (V=%d F=%d)\n", tres, mesh.V(), mesh.F());
-        trellis::DualGrid dg = trellis::mesh_to_flexible_dual_grid(
-            mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), tres, /*coords_only=*/false);
+        trellis::SurfaceVisibility visibility;
+        auto voxelize = [&](int res) {
+            return trellis::mesh_to_flexible_dual_grid(mesh.verts.data(), mesh.V(), mesh.faces.data(),
+                mesh.F(), res, false, 1.f, .2f, .01f, multi ? &visibility : nullptr);
+        };
+        trellis::DualGrid dg = voxelize(tres);
         if (dg.coords.empty()) {
             fprintf(stderr, "[trellis] mesh_to_flexible_dual_grid produced no voxels\n");
             return false;
@@ -687,25 +696,28 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
             printf("      %zu tokens > max_tokens (%d); retrying texturing @res512\n", out_enc.coords.size(), cfg.max_tokens);
             tres = 512;
             tex_res = 512;
-            dg = trellis::mesh_to_flexible_dual_grid(
-                mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), tres, /*coords_only=*/false);
+            dg = voxelize(tres);
             trellis::Model m = trellis::Model::load(M + "/shape_enc.gguf", gpu);
             try { out_enc = trellis::shape_encode(m, dg); } catch (...) { m.free(); throw; }
             m.free();
             printf("      encoded SLAT tokens @res512 = %zu (fine=%zu)\n", out_enc.coords.size(), out_enc.fine_coords.size());
         }
 
-        printf("[tex 3/4] DINOv3@%d + texture SLAT flow + PBR decode\n", tres);
-        vector<float> cond;
+        vector<float> weights;
+        if (multi) weights = trellis::texture_view_weights(dg, visibility, out_enc.coords, views);
+        visibility = {};
+        dg = {};
+        printf("[tex 3/4] DINOv3@%d + texture SLAT flow + PBR decode (views=%zu)\n", tres, views.size());
+        vector<vector<float>> conditions;
         {
-            vector<float> chw = trellis::normalize_cutout(cutout, cut_sz, tres);
             trellis::Model dm = trellis::Model::load(M + "/dinov3.gguf", gpu);
-            try { cond = trellis::dinov3_encode(dm, chw, tres); } catch (...) { dm.free(); throw; }
-            dm.free();
+            ModelGuard dino_guard{dm};
+            for (const auto& cutout : rgb) {
+                auto chw = trellis::normalize_cutout(cutout.pixels, cutout.side, tres);
+                conditions.push_back(trellis::dinov3_encode(dm, chw, tres));
+            }
         }
-        const int Lc = (int)(cond.size() / 1024);
-        vector<float> neg(cond.size(), 0.0f);
-
+        const int Lc = (int)(conditions.front().size() / 1024);
         const int tN = (int)out_enc.coords.size();
         vector<float> slat_norm((size_t)32 * tN);
         for (int n = 0; n < tN; ++n)
@@ -718,6 +730,8 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
             trellis::Model m = trellis::Model::load(tflow, gpu);
             ModelGuard flow_guard{m};
             trellis::DiTParams p; p.in_ch = 64; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
+            // Recompute cross-attention K/V instead of archiving ~765 MiB per 1024 view.
+            p.cache_cross_kv = !multi;
             std::unique_ptr<trellis::DitRunner> run(trellis::make_sparse_runner(m, p, out_enc.coords, Lc));
             trellis::FlowFwd fwd = [&](const vector<float>& st, float ts, const trellis::FlowCond& c) {
                 vector<float> x64((size_t)64 * tN);
@@ -730,8 +744,8 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
             trellis::SamplerParams sp; sp.steps = trellis::stage_steps(cfg.tex_steps, cfg.steps); sp.guidance_strength = 1.0f; sp.guidance_rescale = 0.0f; sp.gi0 = 0.6f; sp.gi1 = 0.9f; sp.rescale_t = 3.0f;
             configure_sampler(sp, "TEX");
             printf("      [tex] steps=%d gs=%.2f (tokens=%d)\n", sp.steps, sp.guidance_strength, tN); fflush(stdout);
-            texlat = trellis::sample_flow(fwd, noise((size_t)32 * tN),
-                                          trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
+            sp.mv_stride = 1; // every mesh condition participates at every step
+            texlat = trellis::sample_mesh_texture(fwd, noise((size_t)32 * tN), conditions, weights, sp);
             run.reset(); m.free();
         }
         for (int n = 0; n < tN; ++n)
@@ -809,24 +823,15 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         for (size_t i = 0; i < mv.steps.size(); ++i) printf("%s%d", i ? "," : "", mv.steps[i]);
         printf("] power=%g uncond=%s\n", cfg.d3d_mv_power, mv.shared_uncond ? "shared" : "per-view");
     }
-    int rgb_sz = 0;
-    auto rgb_cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, rgb_sz);
-    if (rgb_cutout.empty()) return 1;
-
-    vector<int> geom_sz(views.size());
-    vector<vector<unsigned char>> geom_cutout(views.size());
-    for (size_t v = 0; v < views.size(); ++v) {
-        const auto& image = v == 0 && !cfg.geom_image.empty() ? cfg.geom_image : views[v].image;
-        if (multi) printf("[d3d-mv] view %zu az=%d image=%s\n", v, mv.yaw[v], image.c_str());
-        if (v == 0 && cfg.geom_image.empty()) {
-            geom_sz[v] = rgb_sz;
-            geom_cutout[v] = rgb_cutout;
-        } else {
-            if (v == 0) printf("      using --geom-image %s for Direct3D-V3 geometry\n", image.c_str());
-            geom_cutout[v] = make_cutout(image, M, gpu, cfg.birefnet, bg_on_cpu, geom_sz[v]);
-            if (geom_cutout[v].empty()) return 1;
-        }
+    auto rgb = mesh_cutouts(views, cfg, bg_on_cpu);
+    RgbCutout geom_front;
+    if (!cfg.geom_image.empty()) {
+        printf("      using --geom-image %s for Direct3D-V3 geometry\n", cfg.geom_image.c_str());
+        geom_front.pixels = make_cutout(cfg.geom_image, M, gpu, cfg.birefnet, bg_on_cpu, geom_front.side);
+        if (geom_front.pixels.empty()) return 1;
     }
+    if (multi) for (size_t i = 0; i < views.size(); ++i)
+        printf("[d3d-mv] view %zu az=%d image=%s\n", i, mv.yaw[i], views[i].image.c_str());
 
     // Stage 1: Obtain aligned coarse mesh in Direct3D-V3 Y-up space (+X right, +Y up, +Z front).
     trellis::Mesh cur_mesh;
@@ -861,7 +866,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         std::normal_distribution<float> randn(0.f, 1.f);
         auto noise = [&](size_t n) { vector<float> v(n); for (auto& x : v) x = randn(rng); return v; };
 
-        vector<float> chw = trellis::normalize_cutout(rgb_cutout, rgb_sz, 512);
+        vector<float> chw = trellis::normalize_cutout(rgb[0].pixels, rgb[0].side, 512);
         vector<float> cond;
         {
             trellis::Model dm = trellis::Model::load(M + "/dinov3.gguf", gpu);
@@ -982,7 +987,8 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             trellis::Model dm = trellis::Model::load(M + "/dinov3_vithplus.gguf", gpu);
             ModelGuard dino_guard{dm};
             for (size_t v = 0; v < views.size(); ++v) {
-                auto chw = trellis::normalize_cutout_direct3d(geom_cutout[v], geom_sz[v], p.image_size);
+                const auto& geom = v == 0 && !geom_front.pixels.empty() ? geom_front : rgb[v];
+                auto chw = trellis::normalize_cutout_direct3d(geom.pixels, geom.side, p.image_size);
                 mv.contexts.push_back(trellis::dinov3_vithplus_encode(dm, chw, p.image_size));
                 if (mv.contexts.back().size() != mv.contexts.front().size())
                     throw std::runtime_error("d3d: inconsistent view context lengths");
@@ -1015,7 +1021,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         printf("      texture models=%s remesh=%d\n", stage.models.c_str(), remesh);
         // Release per-view DINO embeddings before loading the texture flow.
         mv = {};
-        return texture_arbitrary_mesh(std::move(cur_mesh), remesh, stage, rgb_cutout, rgb_sz,
+        return texture_arbitrary_mesh(std::move(cur_mesh), remesh, stage, views, rgb,
                                       retopo_driver, retopo_run, run_seed, t0);
     }
 
@@ -1340,14 +1346,14 @@ int trellis_run(const trellis::TrellisParams& settings) {
             fprintf(stderr, "[trellis] --texture-mesh: degenerate mesh: %s\n", cfg.texture_mesh.c_str());
             return 1;
         }
-        int cut_sz = 0;
-        const bool bg_on_cpu = backend_is_htp(requested_backend);
-        auto cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, cut_sz);
-        if (cutout.empty()) return 1;
+        // A textured GLB duplicates vertices at UV seams. Reconnect coincident
+        // positions before component filtering so individual charts survive.
+        trellis::weld_vertices(mesh.verts, mesh.faces, nullptr, 1e-6f);
+        auto rgb = mesh_cutouts(views, cfg, backend_is_htp(requested_backend));
         const auto stage = cfg.texture_stage();
         const int geom_res = cfg.remesh_res ? cfg.remesh_res :
             (cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512));
-        return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, cutout, cut_sz,
+        return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, views, rgb,
                                       retopo_driver, retopo_run, run_seed, t0);
     }
 

@@ -96,6 +96,7 @@ add_library(trellis_core STATIC
   src/flow_runner.cpp
   src/multiview.cpp
   src/mv_projection.cpp
+  src/texture_flow.cpp
   src/mesh_quality.cpp
   src/mesh_io.cpp
   src/mesh_voxelize.cpp
@@ -525,6 +526,10 @@ set_target_properties(trellis-test-hy2mv-pipeline PROPERTIES BUILD_RPATH "${GGML
 add_executable(trellis-test-d3dv3-geom src/test_d3dv3_geom.cpp)
 target_link_libraries(trellis-test-d3dv3-geom PRIVATE trellis_core)
 set_target_properties(trellis-test-d3dv3-geom PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-texture-flow src/test_texture_flow.cpp)
+target_link_libraries(trellis-test-texture-flow PRIVATE trellis_core)
+set_target_properties(trellis-test-texture-flow PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-mv-projection src/test_mv_projection.cpp)
 target_link_libraries(trellis-test-mv-projection PRIVATE trellis_core)

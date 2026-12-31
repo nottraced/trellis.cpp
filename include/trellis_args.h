@@ -159,9 +159,7 @@ struct TrellisParams {
     bool direct3d = false;           // run Direct3D-V3 geometry refiner (and optionally texture)
     std::string texture_models; // optional independent Stage 3 GGUF directory
     int remesh_res = 0;         // 0 inherits the legacy geometry resolution
-    bool mv_texture = false;
-    bool mv_materials = false;
-    float mv_texture_power = 8;
+    bool require_mv_flow = false;  // Explicit --mv-texture flow requires multiple RGB views.
     ZBufMode d3d_mv_zbuf = ZBufMode::Environment;
     std::vector<std::string> coarse_candidates;
     bool rank_only = false;

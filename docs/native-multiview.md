@@ -51,10 +51,11 @@ Standalone native HY2MV coarse GLB:
 Native HY2MV Stage 1 → Direct3D-V3 Stage 2 → TRELLIS.2 Stage 3 (no intermediate coarse GLB required):
 ```bash
 ./build/trellis-cli --model direct3d --hy2mv-models /mnt/e/LLM/trellis-cpp/models_hy2mv \
-  --models /path/to/direct3d_models --texture-models /path/to/trellis_models \
+  --models models_direct3d --texture-models models_smd_trellis2 \
   --view front.png:front --view right.png:right --view back.png:back --view left.png:left \
   --hy2mv-steps 10 --hy2mv-cfg 5.0 --hy2mv-res 384 --seed 42 \
-  -o out_final.glb
+  --res 512 --d3d-mv-steps all --d3d-mv-zbuf soft --mv-texture flow \
+  --tex-res 1024 --remesh-res 1024 --tex-steps 4 --tex-seed 42 -o out_final.glb
 ```
 
 ## Build & Lightweight CPU Tests
@@ -77,3 +78,79 @@ cmake --build build -j 3 --target \
 - Image preprocessing reimplements `INTER_AREA`, `INTER_CUBIC` (`A=-0.75`), and bilinear antialias resizing without OpenCV/libtorch (possible ±1/255 rounding differences).
 - Only orthogonal horizontal views (`el=0`, azimuths `0/90/180/270`) are supported by `DinoImageEncoderMV`.
 - License notice: `tencent/Hunyuan3D-2mv` weights are under the Tencent Hunyuan 3D 2.0 Community License Agreement (see `models_hy2mv/licenses/`).
+
+## Stage 3 mesh texture flow
+
+Textured Direct3D and standalone `--texture-mesh` use all RGB inputs automatically.
+One input runs single-view sampling. With 2–4 views, specify front first and each
+remaining cardinal azimuth at most once, at elevation zero. `--mv-texture flow`
+asserts that multiple views are present. `--no-texture` still skips PBR in Direct3D.
+The regular TRELLIS generation pipeline has its own `--mv-stages` controls.
+The mesh path requires the texture stage and canonical axes.
+
+Each RGB cutout uses TRELLIS normalization and a separate DINOv3 encoding. The mesh
+voxelizer records the nearest triangle on each orthographic ray in the X and Y sweeps.
+Each hit contributes to the four adjacent fine voxels and their parent shape tokens
+at resolution R/16. Projected area times the absolute normal cosine cubed approximates
+surface area times cosine to the fourth power. This tolerates reversed winding.
+Per-token weights sum to one. Below four equivalent frontal rays the remaining weight
+goes to the front prediction, including fully hidden regions. `[tex-mv]` reports
+hidden tokens and mean weights. No registration to individual RGB pixels is required.
+
+All views use the same normalized shape SLAT and the same noisy texture latent at
+each step. One sparse runner evaluates them sequentially and recomputes cross-attention
+K/V to limit GPU memory. The sampler blends 32-channel velocities per token before
+each Euler update. SMD with `--tex-steps 4` uses times 1, 0.9, 0.75, 0.5 ending at
+zero, guidance 1 and 16 forwards for four views. A single decoder generates the PBR
+volume. UV export receives no source images. `--project-pbr` controls surface sampling
+of the generated volume independently.
+
+The checkpoint receives no camera pose. Visibility routes predictions outside the
+model. Global self-attention can propagate changes between regions in later steps,
+and thin surfaces can share a token. Conflicting designs or non-cardinal perspective
+can still produce incorrect materials or seams.
+
+### Fixed-mesh comparison
+
+Use the same binary, mesh, seed, model bundle, matte settings and output options.
+Input GLB textures are ignored. Coincident UV seam vertices are welded before
+component filtering. A final GLB has already been remeshed and simplified, so this
+pair measures retexturing on the supplied mesh. Keep the original geometry stages
+out of the comparison. In Bash, with the four PNGs and a locally recolored copy
+`back-edited.png` in the current directory, run
+
+```bash
+common=(--texture-mesh mesh.glb --models models_smd_trellis2 --bg-removal threshold
+        --tex-res 1024 --remesh-res 1024 --tex-steps 4 --atlas 4096 --faces 900000
+        --normal-map on --seed 42 --tex-seed 42 --view front.png:0)
+trellis-cli "${common[@]}" -o single.glb
+for rear in back back-edited; do
+  trellis-cli "${common[@]}" --mv-texture flow --view right.png:90 \
+    --view "${rear}.png:180" --view left.png:270 -o "flow-${rear}.glb"
+done
+```
+
+Check identical token counts and camera weights for the two flow runs. Compare
+unlit color, metallic and roughness on the rear edit and the unchanged face with
+fixed cameras. Inspect thin straps, edges, eyes and transitions between views.
+To compare decoded voxels before remeshing, set `TRELLIS_DUMP_POST` to a distinct
+file per run. Replay only processes an already generated material volume.
+
+### CPU regression tests
+
+```bash
+cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cpu -j3 --target trellis-cli trellis-server post-replay \
+  trellis-test-texture-flow trellis-test-d3dv3-mv trellis-test-multiview trellis-test-mv-projection
+./build-cpu/trellis-test-texture-flow
+./build-cpu/trellis-test-d3dv3-mv
+./build-cpu/trellis-test-multiview
+./build-cpu/trellis-test-mv-projection
+# Optional geometry check at 1024 and small real-weight CPU smoke
+./build-cpu/trellis-test-texture-flow mesh.glb
+./build-cpu/trellis-test-texture-flow models_smd_trellis2 path/to/four-png-directory
+```
+
+The smoke uses 32×32 DINO inputs, four synthetic shape tokens and real texture
+flow weights. It substitutes front for the rear condition and checks the latent
+response. It does not evaluate decoded PBR quality or GPU memory.

@@ -23,6 +23,7 @@ struct DiTParams {
     float ln_eps       = 1e-6f;
     float final_ln_eps = 1e-5f;
     float rms_eps      = 1e-12f;
+    bool  cache_cross_kv = true; // disable per-condition KV storage for sequential mesh views
     bool  cast_f32     = false;   // cast f16 weights to f32 before matmul (precision test)
     // Pixal3D "proj" image-attention mode. The block layout is identical to TRELLIS.2 except
     // that the cross-attention module is wrapped: its weights sit one level deeper, under

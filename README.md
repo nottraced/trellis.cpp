@@ -237,8 +237,8 @@ from the front, 180 back, 270 left, EL +90 top. AZ may also be a name
 | `--mv-stages ss,shape,tex` | which stages blend (default all) |
 
 Each extra view costs about one flow forward per step. All views share the negative CFG
-branch, so a guided step costs V+1 forwards, not 2V. Peak VRAM is unchanged. With a single
-image the output is bit-identical to before. Pixal3D is single-view only. See
+branch, so a guided step costs V+1 forwards. A single runner serves every view.
+Cached attention keys and values can increase peak VRAM. See
 [`docs/spec/30-multiview.md`](docs/spec/30-multiview.md) for the method, the axis convention
 and the test results.
 
@@ -295,12 +295,28 @@ Pre-built F16 GGUFs live at [`ilintar/direct3d-v3-gguf`](https://huggingface.co/
 (drop `dinov3_vithplus.gguf` and `d3dv3_{512,1024,1536}.gguf` into the same `--models` directory,
 or convert them with `python tools/convert_direct3d.py`).
 
+#### Multi-view mesh PBR (Direct3D-V3 and `--texture-mesh`)
+
+One RGB image selects single-view texturing. Two to four images automatically enable
+visibility-weighted texture flow. Use `--mv-texture flow` to require multiple views
+and fail on a missing second image. Supply front first, then unique horizontal views
+at 90°, 180° or 270°. Keep the default camera axes and texture stage enabled.
+Each view conditions a separate prediction at every step before one shared Euler update.
+The UV bake samples the decoded PBR volume. See [Stage 3 and A/B testing](docs/native-multiview.md#stage-3-mesh-texture-flow).
+
+```bash
+trellis-cli --texture-mesh mesh.glb -m models_smd_trellis2 --mv-texture flow \
+  --view front.png:0 --view right.png:90 --view back.png:180 --view left.png:270 \
+  --tex-res 1024 --remesh-res 1024 --tex-steps 4 --tex-seed 42 -o textured-mv.glb
+```
+
 #### Experimental selective multi-view geometry (Direct3D-V3 1.1, CLI)
 
 Supply the front image first, then up to three distinct horizontal views at elevation 0.
 The cameras are at 0° (+Z), 90° (+X, right on the front image), 180° (−Z) and
-270° (−X, left on the front image). The mesh is Y-up. Stage 1 and texturing use
-the front image. `--geom-image` overrides only the front geometry reference.
+270° (−X, left on the front image). The mesh is Y-up. The default TRELLIS.2 coarse
+stage uses the front image. HY2MV and mesh texture flow use every supplied view.
+`--geom-image` overrides only the front Direct3D geometry reference.
 
 ```bash
 trellis-cli --model direct3d -m models --res 512 --no-texture --coarse-mesh coarse.glb \

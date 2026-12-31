@@ -16,6 +16,17 @@ struct DualGrid {
     int grid = 0;
 };
 
+// Optional orthographic depth buffers captured during the X/Y voxelization sweeps.
+// Each hit names the fine voxel at the low corner of the crossed grid edge.
+struct SurfaceVisibility {
+    struct Hit {
+        int voxel = -1;
+        float depth = 0;
+        float cosine2 = 0;
+    };
+    std::array<std::vector<Hit>, 4> hits; // -Y, +X, +Y, -X (front, right, back, left)
+};
+
 // verts: [V*3] in the TRELLIS frame, inside [-0.5, 0.5]^3 (normalize_mesh_trellis); faces [F*3].
 // Every grid-line / triangle crossing registers the four voxels around the crossed edge (three
 // axis sweeps), exactly as o-voxel's intersect_qef. coords_only skips the QEF accumulation and the
@@ -23,6 +34,7 @@ struct DualGrid {
 DualGrid mesh_to_flexible_dual_grid(const float* verts, int64_t V, const int32_t* faces, int64_t F,
                                     int grid, bool coords_only = false,
                                     float face_weight = 1.0f, float boundary_weight = 0.2f,
-                                    float regularization_weight = 1e-2f);
+                                    float regularization_weight = 1e-2f,
+                                    SurfaceVisibility* visibility = nullptr);
 
 } // namespace trellis
