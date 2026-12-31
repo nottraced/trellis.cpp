@@ -40,3 +40,12 @@ Set TRELLIS_DUMP_POST to a local filename during the original textured run to
 save the raw input to postprocessing. Iterate without neural inference using
 `post-replay input.post out.glb --mv-texture project --view front.png:0 --view back.png:180`.
 Supply the same remesh, atlas, normal map and face settings to compare results.
+
+## Optional material heuristic
+
+Add `--mv-materials chroma` with projected textures in the CLI or post-replay.
+The correction fades from a neutral metallic prediction toward a rough dielectric
+when a strongly colored non-front reference disagrees. RGB cannot uniquely identify
+a material. This can suppress real colored metals or make glass too rough.
+Leave it disabled for the control run and compare under changing illumination.
+The normal map and opacity are untouched in both modes.

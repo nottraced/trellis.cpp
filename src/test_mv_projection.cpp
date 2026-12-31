@@ -46,6 +46,14 @@ static void test() {
         CHECK(sample[3]==.83f && sample[4]==.68f && sample[5]==1);
         CHECK(!proj.blend(p,normals[(i+2)%4],sample)); // hidden surface
     }
+    proj.correct_materials=true;
+    float back[]={0,.5f,0}, front[]={0,-.5f,0};
+    float prior[]={.3f,.3f,.3f,.92f,.57f,1};
+    CHECK(proj.blend(front,normals[0],prior) && prior[3]==.92f && prior[4]==.57f);
+    CHECK(proj.blend(back,normals[2],prior) && prior[3]==.92f); // already colored
+    prior[0]=prior[1]=prior[2]=.3f;
+    CHECK(proj.blend(back,normals[2],prior) && prior[3]<.2f && prior[4]>.75f);
+    proj.correct_materials=false;
     std::vector<float> pbr(cube.V()*6,.5f);
     auto bake=[&](const MvTexture* mv){
         return uv_bake(cube.verts,cube.V(),cube.faces,cube.F(),pbr,128,nullptr,nullptr,true,0,mv);

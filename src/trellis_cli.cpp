@@ -566,6 +566,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
             if (!trellis::resolve_views(cfg, rgb, err)) throw std::runtime_error(err);
             projection.views = trellis::project_views(rgb, dv, df);
             projection.power = cfg.mv_texture_power;
+            projection.correct_materials = cfg.mv_materials;
         }
         trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
                                       : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp, cfg.dense_uv, cfg.uv_pad,

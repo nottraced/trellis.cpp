@@ -112,6 +112,10 @@ int main(int argc, char** argv) {
             if (std::string(argv[++i])!="project") return 2;
             use_mv=true;
         }
+        else if (a == "--mv-materials" && i+1 < argc) {
+            if (std::string(argv[++i])!="chroma") return 2;
+            projection.correct_materials=true;
+        }
         else if (a == "--mv-texture-power" && i+1 < argc) {
             if (!trellis::parse_projection_power(argv[++i],projection.power)) return 2;
             power_set=true;
@@ -188,7 +192,7 @@ int main(int argc, char** argv) {
         else { fprintf(stderr, "unknown or incomplete option: %s\n", a.c_str()); return 1; }
     }
     std::string view_error;
-    if ((!use_mv && power_set) || use_mv != !views.empty() || (use_mv && (boxuv || !do_bake ||
+    if ((!use_mv && (power_set || projection.correct_materials)) || use_mv != !views.empty() || (use_mv && (boxuv || !do_bake ||
         !trellis::valid_projection_views(views,view_error)))) {
         fprintf(stderr,"use --mv-texture project with 2-4 --view images and standard UV bake: %s\n",view_error.c_str());
         return 2;

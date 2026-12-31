@@ -198,7 +198,7 @@ std::vector<OrthoView> project_views(const std::vector<ViewSpec>& views,
 
 bool MvTexture::blend(const float* p, const float* n, float* pbr) const {
     if (!n) return false;
-    float sum=0, rgb[3]={};
+    float sum=0, front=0, rgb[3]={};
     for (auto& v : views) {
         float cos=v.facing(n);
         if (cos<=0.15f) continue;
@@ -211,6 +211,7 @@ bool MvTexture::blend(const float* p, const float* n, float* pbr) const {
             !v.mask[k-v.width] || !v.mask[k+v.width]) continue;
         float w=std::pow(std::min(cos,1.f),power);
         sum+=w;
+        if (v.quarter==0) front=w;
         for (int c=0;c<3;++c) {
             float s=v.rgba[4*k+c]/255.f;
             rgb[c]+=w*(s<=.04045f ? s/12.92f : std::pow((s+.055f)/1.055f,2.4f));
@@ -218,10 +219,24 @@ bool MvTexture::blend(const float* p, const float* n, float* pbr) const {
     }
     if (sum<=1e-6f) return false;
     const float confidence=std::min(1.f,sum*8);
+    auto chroma=[](const float* c) {
+        return std::max({c[0],c[1],c[2]}) - std::min({c[0],c[1],c[2]});
+    };
+    float prior_chroma=chroma(pbr);
     for (int c=0;c<3;++c) {
         const float linear=rgb[c]/sum;
         const float srgb=linear<=.0031308f ? 12.92f*linear : 1.055f*std::pow(linear,1/2.4f)-.055f;
         pbr[c]+=confidence*(srgb-pbr[c]);
+    }
+    // Optional heuristic for a specific failure mode: the front-only neural
+    // prior extended neutral metal into a strongly colored, unseen region.
+    // Avoid reclassifying the visible front or already colored metal.
+    if (correct_materials && pbr[3]>.5f) {
+        auto unit=[](float x){ return std::clamp(x,0.f,1.f); };
+        const float strength=confidence*(1-front/sum)*unit((pbr[3]-.5f)/.35f)
+            *unit((.14f-prior_chroma)/.1f)*unit((chroma(pbr)-.08f)/.17f);
+        pbr[3]+=strength*(.1f-pbr[3]);
+        pbr[4]+=strength*std::max(0.f,.8f-pbr[4]);
     }
     return true;
 }

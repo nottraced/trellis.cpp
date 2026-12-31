@@ -25,6 +25,7 @@ std::vector<OrthoView> project_views(const std::vector<ViewSpec>& views,
 struct MvTexture {
     std::vector<OrthoView> views;
     float power = 8;
+    bool correct_materials = false;
     // Keep the neural PBR sample where projection confidence is low.
     bool blend(const float* point, const float* normal, float* pbr) const;
 };

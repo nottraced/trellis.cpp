@@ -277,6 +277,7 @@ void print_usage(const char* argv0, bool server) {
         "                          projection; direct3d runs Direct3D-V3 sparse surface refinement\n"
         "                          (paired with TRELLIS.2 PBR texturing unless --no-texture).\n"
         "      --mv-texture project  blend 2-4 aligned RGB views into the PBR bake\n"
+        "      --mv-materials chroma  experimental non-front metallic correction\n"
         "      --mv-texture-power P  positive texture cosine exponent (default 8)\n"
         "      --texture-models DIR  independent GGUF directory for mesh PBR (default --models)\n"
         "      --remesh-res N      mesh PBR remesh grid, independent of geometry (512 or 1024)\n"
@@ -462,6 +463,11 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
             if (!v || std::strcmp(v,"project")) return false;
             p.mv_texture = true;
         }
+        else if (a == "--mv-materials") {
+            const char* v = need(a.c_str());
+            if (!v || std::strcmp(v,"chroma")) return false;
+            p.mv_materials = true;
+        }
         else if (a == "--mv-texture-power") {
             const char* v = need(a.c_str());
             if (!v || !parse_projection_power(v,p.mv_texture_power)) return false;
@@ -614,8 +620,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (positional == 1)               { p.output = a; positional = 2; }
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
     }
-    if (texture_power_set && !p.mv_texture) {
-        fprintf(stderr, "[trellis] --mv-texture-power requires --mv-texture project\n");
+    if ((texture_power_set || p.mv_materials) && !p.mv_texture) {
+        fprintf(stderr, "[trellis] --mv-materials/--mv-texture-power require --mv-texture project\n");
         return false;
     }
     if (mv_steps && !parse_d3d_mv_steps(mv_steps, p.d3d_steps, p.d3d_mv_steps)) {
