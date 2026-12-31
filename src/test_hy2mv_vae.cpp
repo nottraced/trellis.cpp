@@ -5,6 +5,8 @@
 //   trellis-test-hy2mv-vae <hy2mv_shape_vae.gguf> [gpu=-1] [n_lat=16] [n_layers=16] [n_queries=8]
 // Options:
 //   --analytic-only    Run only Fourier + analytic sphere tests (no GGUF load).
+//   --chunk <N>        Override query chunk size (default 4).
+//   --res <N>          Also run full hy2mv_latents_to_mesh at resolution N (dense).
 //   --dump <prefix>    Write <prefix>_{lat,xyz,out}.bin for NumPy cross-check.
 #include "hy2mv_vae.h"
 #include "trellis_model.h"
@@ -172,9 +174,13 @@ bool test_analytic_sphere() {
 int main(int argc, char** argv) {
     std::vector<const char*> pos;
     bool analytic_only = false;
+    int chunk_size = 4;
+    int mesh_res = 0;
     std::string dump_prefix;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--analytic-only") == 0) analytic_only = true;
+        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) chunk_size = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--res") == 0 && i + 1 < argc) mesh_res = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) dump_prefix = argv[++i];
         else pos.push_back(argv[i]);
     }
@@ -223,9 +229,10 @@ int main(int argc, char** argv) {
     for (float& x : lat) x = dist(rng);
     for (float& x : xyz) x = u(rng);
 
-    std::printf("running VAE decoder: gpu=%d n_lat=%d n_layers=%d n_queries=%d (chunk=4)\n",
-                gpu, n_lat, n_layers, n_queries);
-    trellis::HY2MVVAEDecoder dec(m, lat, n_lat, true, &cfg, 4);
+    std::printf("running VAE decoder: gpu=%d n_lat=%d n_layers=%d n_queries=%d (chunk=%d)\n",
+                gpu, n_lat, n_layers, n_queries, chunk_size);
+    std::fflush(stdout);
+    trellis::HY2MVVAEDecoder dec(m, lat, n_lat, true, &cfg, chunk_size);
     const std::vector<float> out1 = dec.eval_logits(xyz);
     const std::vector<float> out2 = dec.eval_logits(xyz);
 
@@ -246,10 +253,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Verify scale_factor division happens once: passing pre-scaled latents with scale=false must match.
+    // Verify scale_factor division happens once: passing pre-scaled latents (matching
+    // HY2MVVAEDecoder's multiply by 1.0f / scale_factor) with scale=false must match exactly.
     std::vector<float> lat_scaled = lat;
-    for (float& x : lat_scaled) x /= cfg.scale_factor;
-    trellis::HY2MVVAEDecoder dec_prescaled(m, lat_scaled, n_lat, false, &cfg, 4);
+    const float inv_sf = 1.0f / cfg.scale_factor;
+    for (float& x : lat_scaled) x *= inv_sf;
+    trellis::HY2MVVAEDecoder dec_prescaled(m, lat_scaled, n_lat, false, &cfg, chunk_size);
     const std::vector<float> out_ps = dec_prescaled.eval_logits(xyz);
     const double d_sf = max_abs_diff(out1, out_ps);
     std::printf("scale_factor single-division diff=%.3e\n", d_sf);
@@ -257,6 +266,27 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: scale_factor handling mismatch\n");
         m.free();
         return 1;
+    }
+
+    if (mesh_res > 0) {
+        trellis::HY2MVDecodeOptions opts;
+        opts.octree_resolution = mesh_res;
+        opts.min_resolution = 63;
+        opts.num_chunks = chunk_size;
+        opts.bounds = 1.01f;
+        opts.mc_level = 0.0f;
+        opts.scale_latents = true;
+        opts.hierarchical = true;
+        std::printf("running hy2mv_latents_to_mesh: n_lat=%d res=%d chunk=%d\n",
+                    n_lat, mesh_res, chunk_size);
+        std::fflush(stdout);
+        const trellis::Mesh mesh = trellis::hy2mv_latents_to_mesh(m, lat, n_lat, opts, &cfg);
+        if (mesh.V() == 0 || mesh.F() == 0) {
+            std::fprintf(stderr, "FAIL: hy2mv_latents_to_mesh returned empty mesh\n");
+            m.free();
+            return 1;
+        }
+        std::printf("mesh ok: V=%d F=%d\n", mesh.V(), mesh.F());
     }
 
     if (!dump_prefix.empty()) {

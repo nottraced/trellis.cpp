@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <array>
@@ -473,7 +474,11 @@ HY2MVVAEDecoder::HY2MVVAEDecoder(
     const int n_layers = cfg_.max_decoder_layers >= 0
                              ? std::min(cfg_.max_decoder_layers, cfg_.num_decoder_layers)
                              : cfg_.num_decoder_layers;
-    const bool no_fa = env_flag_set("TRELLIS_NOFA");
+    // On CPU, ggml_compute_forward_flash_attn_ext takes the un-tiled scalar fallback for
+    // BF16 K/V (slow, and where trellis-cli[15606] hit SIGSEGV error 15 at 0xa84d0).
+    // Tiled F32 sdpa_dense is ~2x faster on CPU, exact in F32, and bounded to 256 MiB/tile.
+    const bool is_cpu = ggml_backend_is_cpu(model_.backend);
+    const bool no_fa = env_flag_set("TRELLIS_NOFA") || is_cpu;
     const bool use_fa_lat = !no_fa && (n_lat_ > kFaMinTokens);
 
     // Divide raw latents by scale_factor exactly once.
@@ -577,7 +582,13 @@ HY2MVVAEDecoder::HY2MVVAEDecoder(
     // --- Stage B: Build reusable query-chunk cross-attention graph ---
     const int out_dim = 3 * (cfg_.num_freqs * 2 + 1);
     const bool use_fa_q = !no_fa && (n_lat_ > kFaMinTokens);
-    const size_t est_q_tensors = 512 + (size_t)((chunk_size_ + 63) / 64) * 4;
+    int64_t q_attn_chunks = 1;
+    if (!use_fa_q) {
+        const int64_t row_bytes = (int64_t)n_lat_ * NH * (int64_t)sizeof(float);
+        const int64_t max_q = std::max<int64_t>(1, kDenseAttnTileBytes / std::max<int64_t>(1, row_bytes));
+        q_attn_chunks = (chunk_size_ + max_q - 1) / max_q;
+    }
+    const size_t est_q_tensors = 512 + (size_t)((chunk_size_ + 63) / 64) * 4 + (size_t)q_attn_chunks * 10;
     const size_t max_q_nodes = std::max<size_t>(4096, est_q_tensors * 2);
     const size_t q_meta =
         ggml_tensor_overhead() * est_q_tensors +

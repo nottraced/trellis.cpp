@@ -5,6 +5,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "stb_image.h"
 
 #include <algorithm>
@@ -447,7 +448,10 @@ std::unique_ptr<EncGraph> build_encoder_graph(const Model& m, const HY2MVEncoder
         throw std::invalid_argument("hy2mv_encoder: image produces more tokens than position_embeddings");
     }
 
-    const bool no_fa = env_flag_set("TRELLIS_NOFA");
+    // On CPU, ggml_compute_forward_flash_attn_ext takes the un-tiled scalar fallback for
+    // BF16 K/V (slow, and where trellis-cli hit SIGSEGV error 14/15 at 0xa84d0 in DiT and
+    // ShapeVAE). Use tiled F32 sdpa_dense on CPU; keep FlashAttention on GPU unchanged.
+    const bool no_fa = env_flag_set("TRELLIS_NOFA") || ggml_backend_is_cpu(m.backend);
     const bool use_fa = !no_fa && (n_tok > kFaMinTokens);
 
     int64_t attn_chunks = 1;
