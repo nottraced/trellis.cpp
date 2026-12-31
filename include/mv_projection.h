@@ -16,6 +16,8 @@ struct OrthoView {
     bool contains(const float* p, int margin = 0) const;
 };
 
+// Alpha >= 128, or remove border-connected white on opaque images.
+std::vector<uint8_t> foreground_mask(const unsigned char* rgba, int w, int h);
 bool valid_projection_views(const std::vector<ViewSpec>& views, std::string& error);
 std::vector<OrthoView> project_views(const std::vector<ViewSpec>& views,
                                     const std::vector<float>& vertices,

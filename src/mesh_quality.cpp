@@ -15,13 +15,19 @@ float MeshQuality::score() const {
 
 MeshQuality measure_mesh(const std::string& path, const std::vector<ViewSpec>& views) {
     Mesh mesh;
-    MeshNorm transform;
     std::string err;
     if (!load_mesh(path,mesh,err)) throw std::runtime_error(path+": "+err);
-    if (!normalize_mesh_trellis(mesh,transform)) throw std::runtime_error(path+": degenerate mesh");
+    return measure_mesh(std::move(mesh), views);
+}
+
+MeshQuality measure_mesh(Mesh mesh, const std::vector<ViewSpec>& views) {
+    MeshNorm transform;
+    if (mesh.verts.size()%3 || !normalize_mesh_trellis(mesh,transform))
+        throw std::runtime_error("cannot rank degenerate mesh");
     auto cameras=project_views(views,mesh.verts,mesh.faces);
     MeshQuality result;
     for (const auto& camera : cameras) {
+        result.view_iou.at(camera.quarter)=camera.iou;
         result.mean_iou+=camera.iou/cameras.size();
         result.min_iou=std::min(result.min_iou,camera.iou);
     }

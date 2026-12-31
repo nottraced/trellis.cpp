@@ -10,6 +10,10 @@ struct Model;
 // Returns [3*S*S] float in torch CHW order (== ggml [S,S,3,1]), or empty on failure.
 std::vector<float> preprocess_image(const std::string& path, int S = 512);
 
+// Crop straight RGBA pixels and premultiply with the supplied per-pixel matte.
+std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H,
+                                            const std::vector<float>& alpha, int& sz, bool reference = false);
+
 // Non-neural background removal: existing alpha if present, else white-bg threshold;
 // bbox-crop + premultiply on transparent black -> square RGBA uint8 cutout (size in `sz`).
 // reference selects TRELLIS.2's 1024 cap, tight alpha crop and Lanczos resampling.

@@ -16,15 +16,23 @@
 // sampler exactly, including its normalisation (see docs/spec/30-multiview.md).
 #pragma once
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace trellis {
 
+// Shared, straight-alpha canvas for native sheet inputs. File views leave this empty.
+struct ViewCanvas {
+    int side = 0;
+    std::vector<unsigned char> rgba;
+};
+
 struct ViewSpec {
     std::string image;
     float az_deg = 0.0f;   // 0 front, 90 camera on viewer +X ("right"), 180 back, 270 left
     float el_deg = 0.0f;   // +90 top, -90 bottom
+    std::shared_ptr<const ViewCanvas> canvas;
 };
 
 enum class FrontAxis { NegY, PosY, PosX, NegX, RefZ, RefX };

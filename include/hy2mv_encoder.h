@@ -52,7 +52,8 @@ std::vector<float> hy2mv_preprocess_image(
     const std::string& path,
     int proc_size = 512,
     int image_size = 518,
-    float border_ratio = 0.15f);
+    float border_ratio = 0.15f,
+    const ViewCanvas* canvas = nullptr);
 
 // Encode a single preprocessed CHW [3 * S * S] image (S divisible by patch_size;
 // S == cfg.image_size for full inference, smaller S slices position_embeddings for tests).

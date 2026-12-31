@@ -652,7 +652,7 @@ std::vector<float> hy2mv_preprocess_image(
     const std::string& path,
     int proc_size,
     int image_size,
-    float border_ratio) {
+    float border_ratio, const ViewCanvas* canvas) {
     if (path.empty()) throw std::invalid_argument("hy2mv_preprocess_image: empty image path");
     if (proc_size <= 0 || image_size <= 0) {
         throw std::invalid_argument("hy2mv_preprocess_image: invalid target size");
@@ -662,7 +662,10 @@ std::vector<float> hy2mv_preprocess_image(
     }
 
     int W = 0, H = 0, ch = 0;
-    std::unique_ptr<unsigned char, StbiDeleter> raw(stbi_load(path.c_str(), &W, &H, &ch, 4));
+    std::unique_ptr<unsigned char, StbiDeleter> file;
+    if (canvas) W = H = canvas->side;
+    else file.reset(stbi_load(path.c_str(), &W, &H, &ch, 4));
+    const auto* raw = canvas ? canvas->rgba.data() : file.get();
     if (!raw || W <= 0 || H <= 0) {
         throw std::runtime_error("hy2mv_preprocess_image: failed to load image '" + path + "'");
     }
@@ -670,7 +673,7 @@ std::vector<float> hy2mv_preprocess_image(
     // Bounding box of non-zero alpha (matches ImageProcessorV2.recenter).
     int r_min = H, r_max = -1, c_min = W, c_max = -1;
     for (int y = 0; y < H; ++y) {
-        const uint8_t* row = raw.get() + (size_t)y * (size_t)W * 4;
+        const uint8_t* row = raw + (size_t)y * (size_t)W * 4;
         for (int x = 0; x < W; ++x) {
             if (row[x * 4 + 3] > 0) {
                 r_min = std::min(r_min, y);
@@ -699,7 +702,7 @@ std::vector<float> hy2mv_preprocess_image(
     const int x2_min = (size - w2) / 2;
 
     const std::vector<uint8_t> cropped =
-        resize_area_or_bilinear_rgba(raw.get(), W, H, r_min, c_min, h, w, w2, h2);
+        resize_area_or_bilinear_rgba(raw, W, H, r_min, c_min, h, w, w2, h2);
 
     // Composite centered crop over white background (255, 255, 255).
     std::vector<uint8_t> canvas_rgb((size_t)size * (size_t)size * 3, 255);
@@ -764,7 +767,7 @@ std::vector<float> hy2mv_encode(
             throw std::invalid_argument("hy2mv_encode: view index out of range");
         }
         const std::vector<float> chw =
-            hy2mv_preprocess_image(spec.image, cfg.proc_size, S, cfg.border_ratio);
+            hy2mv_preprocess_image(spec.image, cfg.proc_size, S, cfg.border_ratio, spec.canvas.get());
         ggml_backend_tensor_set(eg->img_in, chw.data(), 0, chw.size() * sizeof(float));
         if (eg->exec.compute(eg->graph, "hy2mv_dinov2") != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("hy2mv_encode: compute failed for view '" + spec.image + "'");

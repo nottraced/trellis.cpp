@@ -2,8 +2,12 @@
 #pragma once
 #include <cstdint>
 #include <vector>
+#include <string>
 
 namespace trellis {
+
+// Escape a CLI argument as a quoted UTF-8 JSON string.
+std::string json_cli_string(const std::string& value);
 
 // Area-weighted smooth normals over exact-position welded vertices, in glTF's
 // coordinate frame. Shared by triangle GLB and textured quad OBJ consumers.

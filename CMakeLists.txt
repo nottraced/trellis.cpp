@@ -98,6 +98,7 @@ add_library(trellis_core STATIC
   src/mv_projection.cpp
   src/texture_flow.cpp
   src/mesh_quality.cpp
+  src/mv_sheet.cpp
   src/mesh_io.cpp
   src/mesh_voxelize.cpp
   src/ss_decoder.cpp
@@ -530,6 +531,10 @@ set_target_properties(trellis-test-d3dv3-geom PROPERTIES BUILD_RPATH "${GGML_RPA
 add_executable(trellis-test-texture-flow src/test_texture_flow.cpp)
 target_link_libraries(trellis-test-texture-flow PRIVATE trellis_core)
 set_target_properties(trellis-test-texture-flow PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-mv-sheet src/test_mv_sheet.cpp src/trellis_args.cpp)
+target_link_libraries(trellis-test-mv-sheet PRIVATE trellis_core)
+set_target_properties(trellis-test-mv-sheet PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-mv-projection src/test_mv_projection.cpp)
 target_link_libraries(trellis-test-mv-projection PRIVATE trellis_core)

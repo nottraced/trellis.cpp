@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
         std::string error;
         if (!trellis::resolve_views(p, views, error)) {
             fprintf(stderr, "[trellis] %s\n", error.c_str());
-            if (p.image.empty() && p.views.empty()) trellis::print_usage(argv[0], /*server=*/false);
+            if (p.image.empty() && p.views.empty() && p.mv_sheet.empty()) trellis::print_usage(argv[0], /*server=*/false);
             return 1;
         }
     }

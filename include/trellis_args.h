@@ -163,6 +163,8 @@ struct TrellisParams {
     ZBufMode d3d_mv_zbuf = ZBufMode::Environment;
     std::vector<std::string> coarse_candidates;
     bool rank_only = false;
+    std::string mv_sheet, sheet_order, mv_report;
+    std::vector<uint32_t> hy2mv_seeds;
     std::string coarse_mesh;         // optional coarse mesh for Direct3D-V3 (else TRELLIS.2 Stage-1)
     std::string hy2mv_models;        // optional HY2MV Turbo Stage-1 GGUF dir (direct in-memory -> D3D)
     int   hy2mv_steps    = 10;       // HY2MV Turbo consistency sampling steps

@@ -7,6 +7,7 @@
 #include "multiview.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,11 @@ struct HY2MVPipelineParams {
 Mesh hy2mv_run_stage1(
     const HY2MVPipelineParams& params,
     const std::vector<ViewSpec>& views);
+
+// Encode once. Deliver each Y-up mesh after releasing the sampler and decoder.
+void hy2mv_candidates(HY2MVPipelineParams params, const std::vector<ViewSpec>& views,
+                      const std::vector<uint32_t>& seeds,
+                      const std::function<void(uint32_t, Mesh)>& consume);
 
 // Convert HY2MV / glTF Y-up (x, y, z) -> TRELLIS Z-up (x, -z, y) so trellis::write_glb
 // rotates it right back to the exact Y-up GLB coordinates (x, y, z).

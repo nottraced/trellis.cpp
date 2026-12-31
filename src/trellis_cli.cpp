@@ -13,6 +13,7 @@
 #include "multiview.h"
 #include "mesh_io.h"
 #include "mesh_quality.h"
+#include "mv_sheet.h"
 #include "mesh_voxelize.h"
 #include "shape_encoder.h"
 #include "direct3d_geom.h"
@@ -568,13 +569,14 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         if (bm.ok()) {
             if (pix) pixal3d_to_trellis_frame(bm.verts);
             if (refine_norm) trellis::restore_mesh_transform(bm.verts, *refine_norm);
-            trellis::write_glb_textured(outglb.c_str(), bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
+            if (!trellis::write_glb_textured(outglb.c_str(), bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
                                         bm.faces.data(), (int64_t)bm.faces.size()/3, bm.base.data(), bm.mr.data(), bm.T,
                                         /*double_sided=*/rm.F() == 0, run_seed,
                                         cfg.copyright.empty() ? nullptr : cfg.copyright.c_str(),
                                         /*use_webp=*/cfg.webp != 0,
                                         bm.nrm.empty() ? nullptr : bm.nrm.data(),
-                                        bm.tangents.empty() ? nullptr : bm.tangents.data(), cfg.tex_seed);
+                                        bm.tangents.empty() ? nullptr : bm.tangents.data(), cfg.tex_seed))
+                throw std::runtime_error("failed to write textured GLB: " + outglb);
             dt_glb = now() - pts;
             printf("  [post-time] weld=%.2fs fill=%.2fs bvh=%.2fs remesh=%.2fs clean=%.2fs decim=%.2fs post_decim=%.2fs nrm_bvh=%.2fs uv=%.2fs glb=%.2fs total=%.2fs\n",
                    post.weld, post.fill, post.bvh_time, post.remesh, post.clean, dt_decim, dt_post_decim, dt_nrm_bvh, dt_uv, dt_glb, now() - pt0 + post.cpu_bg);
@@ -638,7 +640,12 @@ static vector<RgbCutout> mesh_cutouts(const vector<trellis::ViewSpec>& views,
                                        const trellis::TrellisParams& cfg, bool bg_on_cpu) {
     vector<RgbCutout> rgb(views.size());
     for (size_t i = 0; i < views.size(); ++i) {
-        rgb[i].pixels = make_cutout(views[i].image, cfg.models, cfg.gpu, cfg.birefnet, bg_on_cpu, rgb[i].side);
+        if (views[i].canvas) {
+            const auto& c = *views[i].canvas;
+            vector<float> alpha(c.side*c.side);
+            for (size_t j=0; j<alpha.size(); ++j) alpha[j] = c.rgba[4*j+3] / 255.f;
+            rgb[i].pixels = trellis::alpha_to_cutout(c.rgba.data(), c.side, c.side, alpha, rgb[i].side);
+        } else rgb[i].pixels = make_cutout(views[i].image, cfg.models, cfg.gpu, cfg.birefnet, bg_on_cpu, rgb[i].side);
         if (rgb[i].pixels.empty()) throw std::runtime_error("cannot preprocess RGB view " + views[i].image);
     }
     return rgb;
@@ -804,7 +811,8 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
                                  const std::string& requested_backend,
                                  const std::filesystem::path& retopo_driver,
                                  const std::filesystem::path& retopo_run,
-                                 uint32_t run_seed, double t0) {
+                                 uint32_t run_seed, double t0,
+                                 trellis::SheetRun* sheet = nullptr) {
     const std::string& M = cfg.models;
     const int gpu = cfg.gpu;
     const bool F32 = cfg.f32;
@@ -854,7 +862,19 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
         hp.seed = hseed;
         hp.octree_resolution = cfg.hy2mv_res;
         // Direct in-memory Y-up handoff matching GLB coordinates (no intermediate file).
-        cur_mesh = trellis::hy2mv_run_stage1(hp, views);
+        if (sheet) {
+            trellis::hy2mv_candidates(hp, views, cfg.hy2mv_seeds, [&](uint32_t seed, trellis::Mesh candidate) {
+                if (!candidate.F() || !candidate.V())
+                    throw std::runtime_error("empty HY2MV mesh for seed "+std::to_string(seed));
+                const auto m = trellis::measure_mesh(candidate, views);
+                printf("[rank] seed=%u mean=%.5f min=%.5f outside=%.5f bottom=%.5f major=%d score=%.9g\n",
+                       seed,m.mean_iou,m.min_iou,m.outside,m.low,m.major,m.score());
+                if (sheet->consider(m)) cur_mesh = std::move(candidate);
+                sheet->write(cfg,run_seed,"ranking");
+            });
+            printf("[rank] winner=%u score=%.9g\n",cfg.hy2mv_seeds.at(sheet->best),sheet->scores.at(sheet->best).score());
+            sheet->write(cfg,run_seed,"geometry");
+        } else cur_mesh = trellis::hy2mv_run_stage1(hp, views);
         if (cur_mesh.V() == 0 || cur_mesh.F() == 0) {
             fprintf(stderr, "[d3d] HY2MV Turbo Stage-1 produced an empty mesh\n");
             return 1;
@@ -1016,6 +1036,7 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
 
     if (cfg.texture) {
         printf("[d3d 4/4] texturing Direct3D-V3 mesh via TRELLIS.2 PBR pipeline\n");
+        if (sheet) sheet->write(cfg,run_seed,"texture");
         const auto stage = cfg.texture_stage();
         const int remesh = cfg.remesh_res ? cfg.remesh_res : target_res;
         printf("      texture models=%s remesh=%d\n", stage.models.c_str(), remesh);
@@ -1105,6 +1126,19 @@ static std::vector<std::array<int,3>> quantize_with_backoff(const std::vector<st
         printf("      res%d (grid %d) -> %d tokens >= %d, backing off -128\n",
                hr_res, gi, (int)q.size(), max_tok);
         hr_res = std::max(floor_res, hr_res - 128);
+    }
+}
+
+static void check_texture_models(const trellis::TrellisParams& cfg) {
+    if (!cfg.texture_models.empty() || !cfg.mv_sheet.empty()) {
+        // Fail before the expensive geometry pass if the separate PBR bundle is incomplete.
+        const int res = cfg.tex_res > 0 ? cfg.tex_res : (cfg.texture_stage().cascade ? 1024 : 512);
+        for (const std::string& file : std::vector<std::string>{
+                "shape_enc.gguf", "dinov3.gguf", "tex_dec.gguf", "tex_flow_" + std::to_string(res) + ".gguf"}) {
+            const auto path = std::filesystem::path(cfg.texture_models.empty() ? cfg.models : cfg.texture_models) / file;
+            if (!std::filesystem::is_regular_file(path))
+                throw std::runtime_error("missing texture model: " + path.string());
+        }
     }
 }
 
@@ -1265,16 +1299,50 @@ int trellis_run(const trellis::TrellisParams& settings) {
         if (cfg.rank_only) return 0;
         cfg.coarse_candidates.clear();
     }
-    if (!cfg.texture_models.empty()) {
-        // Fail before the expensive geometry pass if the separate PBR bundle is incomplete.
-        const int res = cfg.tex_res > 0 ? cfg.tex_res : (cfg.texture_stage().cascade ? 1024 : 512);
-        for (const std::string& file : std::vector<std::string>{
-                "shape_enc.gguf", "dinov3.gguf", "tex_dec.gguf", "tex_flow_" + std::to_string(res) + ".gguf"}) {
-            const auto path = fs::path(cfg.texture_models) / file;
-            if (!fs::is_regular_file(path))
-                throw std::runtime_error("missing texture model: " + path.string());
+    if (!cfg.mv_sheet.empty()) {
+        auto aliases = [](const fs::path& a, const fs::path& b) {
+            return fs::absolute(a).lexically_normal()==fs::absolute(b).lexically_normal() ||
+                   (fs::exists(a) && fs::exists(b) && fs::equivalent(a,b));
+        };
+        if (cfg.output.empty() || aliases(cfg.mv_sheet,cfg.output) ||
+            (!cfg.mv_report.empty() && (aliases(cfg.mv_report,cfg.output) || aliases(cfg.mv_report,cfg.mv_sheet))))
+            throw std::invalid_argument("use distinct sheet, GLB and report paths");
+        trellis::SheetRun sheet;
+        const double start=now();
+        try {
+            printf("[sheet] prepare %s order=%s\n",cfg.mv_sheet.c_str(),cfg.sheet_order.c_str());
+            views=trellis::prepare_sheet(cfg.mv_sheet,cfg.sheet_order,sheet);
+        } catch (const std::invalid_argument& e) {
+            sheet.write(cfg,run_seed,"error",e.what());
+            fprintf(stderr,"[sheet] %s\n",e.what());
+            return 2;
+        }
+        sheet.write(cfg,run_seed,"prepared");
+        // A newly created report may resolve to the output through a directory
+        // symlink or case folding on Windows.
+        if (!cfg.mv_report.empty() && aliases(cfg.mv_report,cfg.output))
+            throw std::invalid_argument("report and output refer to the same file");
+        try {
+            if (std::getenv("TRELLIS_STOP_AFTER_POST_DUMP") || std::getenv("TRELLIS_DUMP_DUAL_PBR_POST"))
+                throw std::invalid_argument("unset POST stop and dual PBR overrides for --mv-sheet");
+            check_texture_models(cfg);
+            const auto need_model = [](const fs::path& path) {
+                if (!fs::is_regular_file(path)) throw std::runtime_error("missing model: "+path.string());
+            };
+            for (const char* file : {"hy2mv_dinov2_giant_mv.gguf","hy2mv_dit_turbo.gguf","hy2mv_shape_vae.gguf"})
+                need_model(fs::path(cfg.hy2mv_models)/file);
+            need_model(fs::path(cfg.models)/"dinov3_vithplus.gguf");
+            for (int res : {512,1024,1536}) if (res<=cfg.hr_res)
+                need_model(fs::path(cfg.models)/("d3dv3_"+std::to_string(res)+".gguf"));
+            const int rc=run_direct3d_pipeline(cfg,views,requested_backend,retopo_driver,retopo_run,run_seed,start,&sheet);
+            sheet.write(cfg,run_seed,rc ? "error" : "complete",rc ? "pipeline failed, see stderr" : "");
+            return rc;
+        } catch (const std::exception& e) {
+            sheet.write(cfg,run_seed,"error",e.what());
+            throw;
         }
     }
+    check_texture_models(cfg);
     const int V = (int)views.size();
     const bool pix_mv = pix && V > 1;
     const std::string ss_path = M + (pix_mv ? "/pixal3d_ss_flow_mv.gguf" :

@@ -295,6 +295,23 @@ Pre-built F16 GGUFs live at [`ilintar/direct3d-v3-gguf`](https://huggingface.co/
 (drop `dinov3_vithplus.gguf` and `d3dv3_{512,1024,1536}.gguf` into the same `--models` directory,
 or convert them with `python tools/convert_direct3d.py`).
 
+#### Generate a textured GLB from one 2×2 sheet
+
+Use a PNG or JPEG with four orthographic views on white or transparency.
+The default order is front and right on top, back and left below.
+For a different layout, pass the four camera names in row-major order.
+
+```bash
+trellis-cli --model direct3d --mv-sheet sheet.jpg --sheet-order front,right,back,left \
+  --hy2mv-models models_hy2mv --hy2mv-seeds 42,43,44,45 --models models_direct3d \
+  --texture-models models_smd_trellis2 --seed 42 --tex-seed 42 --mv-report run.json \
+  --atlas 4096 --faces 900000 --normal-map on --webp on -o result.glb
+```
+
+The native CLI checks and aligns the four silhouettes, ranks HY2MV coarse meshes,
+then refines and textures the winner once. See [sheet input, defaults, checks and JSON](docs/native-multiview.md#automatic-sheet-pipeline).
+Single-image and manual `--view` commands keep their existing behavior.
+
 #### Multi-view mesh PBR (Direct3D-V3 and `--texture-mesh`)
 
 One RGB image selects single-view texturing. Two to four images automatically enable

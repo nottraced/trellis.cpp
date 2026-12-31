@@ -148,6 +148,16 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
     std::vector<ViewSpec> v;
     if (!p.image.empty()) v.push_back(ViewSpec{ p.image, 0.0f, 0.0f });
     for (const ViewSpec& s : p.views) v.push_back(s);
+    if (!p.mv_sheet.empty()) {
+        if (!v.empty() || !p.direct3d || p.hy2mv_models.empty() || !p.texture ||
+            !p.geom_image.empty() || p.birefnet==1 || p.retopo || !p.dump_post.empty()) {
+            error = "--mv-sheet requires textured --model direct3d with --hy2mv-models, without "
+                    "image, --view, --geom-image, BiRefNet, --retopo or --dump-post";
+            return false;
+        }
+        // Validate camera constraints before loading the actual canvases.
+        for (int i=0; i<4; ++i) v.push_back({p.mv_sheet,90.f*i});
+    }
     if (v.empty()) {
         error = p.refine_mesh.empty() ? "no input image (give <image.png>, --image or --view)"
                                       : "--refine-mesh needs at least one view image (--image or --view)";
@@ -421,6 +431,10 @@ void print_usage(const char* argv0, bool server) {
         "      --retopo-no-weld-fill  skip initial weld/fill before tetra remesh\n"
         "      --retopo-dual-pbr  decode 1024 PBR for quad export with 512 primary PBR\n"
         "      --retopo-workdir DIR   large intermediates (default .codex/retopo/runs)\n"
+        "      --mv-sheet PATH     2x2 PNG/JPEG for Direct3D + HY2MV ranked generation\n"
+        "      --sheet-order LIST  row-major quadrant names (default front,right,back,left)\n"
+        "      --hy2mv-seeds LIST  distinct Stage 1 uint32 seeds (default 42,43,44,45)\n"
+        "      --mv-report PATH    sheet checks, seed ranking and result as JSON\n"
         "      --hy2mv-models DIR  HY2MV Turbo Stage-1 GGUF dir (direct in-memory -> Direct3D Stage 2)\n"
         "      --hy2mv-steps N     HY2MV Turbo consistency steps (default 10)\n"
         "      --hy2mv-cfg F       HY2MV Turbo guidance scale (default 5.0)\n"
@@ -444,6 +458,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
     int positional = 0;
     const char* mv_steps = nullptr;
     bool mv_power_set = false;
+    bool single_seed = false, hy_res = false, d3d_cfg = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -471,6 +486,33 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         if      (a == "-h" || a == "--help")    { p.help = true; return false; }
         else if (a == "-i" || a == "--image")   { const char* v = need(a.c_str()); if (!v) return false; p.image = v; }
         else if (a == "-o" || a == "--output")  { const char* v = need(a.c_str()); if (!v) return false; p.output = v; }
+        else if (a == "--mv-sheet" || a == "--sheet-order" || a == "--mv-report") {
+            const char* v = need(a.c_str());
+            auto& target = a=="--mv-sheet" ? p.mv_sheet : a=="--sheet-order" ? p.sheet_order : p.mv_report;
+            if (!v || !*v || !target.empty()) {
+                fprintf(stderr,"[trellis] %s requires one non-empty value\n",a.c_str());
+                return false;
+            }
+            target=v;
+        }
+        else if (a == "--hy2mv-seeds") {
+            const char* v = need(a.c_str());
+            if (!v) return false;
+            const std::string list(v);
+            for (size_t start=0;;) {
+                const auto end=list.find(',',start);
+                uint32_t seed;
+                auto& seeds=p.hy2mv_seeds;
+                if (!parse_seed(list.substr(start,end-start),seed) || seeds.size()>=32 ||
+                    std::find(seeds.begin(),seeds.end(),seed)!=seeds.end()) {
+                    fprintf(stderr,"[trellis] --hy2mv-seeds expects 1..32 distinct comma-separated uint32 seeds\n");
+                    return false;
+                }
+                seeds.push_back(seed);
+                if (end==std::string::npos) break;
+                start=end+1;
+            }
+        }
         else if (a == "--view")                 { const char* v = need(a.c_str()); if (!v) return false;
                                                   ViewSpec vs; std::string error;
                                                   if (!parse_view_spec(v, vs, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; }
@@ -554,13 +596,13 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   if (end == v || *end || errno == ERANGE || !std::isfinite(p.hy2mv_cfg) || p.hy2mv_cfg < 0.0f) {
                                                       fprintf(stderr, "[trellis] --hy2mv-cfg must be finite and >= 0\n"); return false;
                                                   } }
-        else if (a == "--hy2mv-res")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.hy2mv_res) || p.hy2mv_res < 16 || p.hy2mv_res > 512) { fprintf(stderr, "[trellis] --hy2mv-res must be in 16..512\n"); return false; } }
-        else if (a == "--hy2mv-seed")           { const char* v = need(a.c_str()); if (!v) return false;
+        else if (a == "--hy2mv-res")            { hy_res=true; const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.hy2mv_res) || p.hy2mv_res < 16 || p.hy2mv_res > 512) { fprintf(stderr, "[trellis] --hy2mv-res must be in 16..512\n"); return false; } }
+        else if (a == "--hy2mv-seed")           { single_seed=true; const char* v = need(a.c_str()); if (!v) return false;
                                                   if (std::strcmp(v, "-1") == 0) p.hy2mv_seed = -1;
                                                   else { uint32_t s = 0; if (!parse_seed(v, s)) { fprintf(stderr, "[trellis] --hy2mv-seed must be -1 or uint32\n"); return false; } p.hy2mv_seed = (int64_t)s; } }
         else if (a == "--geom-image")           { const char* v = need(a.c_str()); if (!v) return false; p.geom_image = v; }
         else if (a == "--d3d-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_steps) || p.d3d_steps <= 0) return false; }
-        else if (a == "--d3d-cfg")              { const char* v = need(a.c_str()); if (!v) return false; p.d3d_cfg = (float)atof(v); }
+        else if (a == "--d3d-cfg")              { d3d_cfg=true; const char* v = need(a.c_str()); if (!v) return false; p.d3d_cfg = (float)atof(v); }
         else if (a == "--d3d-mv-steps")         { mv_steps = need(a.c_str()); if (!mv_steps) return false; }
         else if (a == "--d3d-mv-shared-uncond") { p.d3d_mv_shared_uncond = true; }
         else if (a == "--d3d-mv-power") {
@@ -681,13 +723,37 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (positional == 1)               { p.output = a; positional = 2; }
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
     }
+    if (!p.mv_sheet.empty()) {
+        if (single_seed) {
+            fprintf(stderr,"[trellis] use --hy2mv-seeds instead of --hy2mv-seed with --mv-sheet\n");
+            return false;
+        }
+        if (p.tex_res!=-1 && p.tex_res!=512 && p.tex_res!=1024) {
+            fprintf(stderr,"[trellis] --mv-sheet requires --tex-res 512 or 1024\n");
+            return false;
+        }
+        if (p.sheet_order.empty()) p.sheet_order="front,right,back,left";
+        if (p.hy2mv_seeds.empty()) p.hy2mv_seeds={42,43,44,45};
+        if (!hy_res) p.hy2mv_res=192;
+        if (!p.res_explicit) p.set_res(512);
+        if (!mv_steps) mv_steps="all";
+        if (!d3d_cfg) p.d3d_cfg=4;
+        if (p.d3d_mv_zbuf==ZBufMode::Environment) p.d3d_mv_zbuf=ZBufMode::Soft;
+        if (p.tex_res<0) p.tex_res=1024;
+        if (!p.remesh_res) p.remesh_res=1024;
+        if (!p.tex_steps && !p.steps) p.tex_steps=4;
+        p.require_mv_flow=true;
+    } else if (!p.sheet_order.empty() || !p.mv_report.empty() || !p.hy2mv_seeds.empty()) {
+        fprintf(stderr,"[trellis] --sheet-order, --hy2mv-seeds and --mv-report require --mv-sheet\n");
+        return false;
+    }
     if (mv_steps && !parse_d3d_mv_steps(mv_steps, p.d3d_steps, p.d3d_mv_steps)) {
         fprintf(stderr, "[trellis] --d3d-mv-steps expects last, mid, all or unique indices in [0,%d] separated by commas\n",
                 p.d3d_steps - 1);
         return false;
     }
     if ((mv_steps || mv_power_set || p.d3d_mv_shared_uncond || p.d3d_mv_zbuf != ZBufMode::Environment) &&
-        (!p.direct3d || p.views.size() + (p.image.empty() ? 0 : 1) < 2)) {
+        (!p.direct3d || (p.mv_sheet.empty() && p.views.size() + (p.image.empty() ? 0 : 1) < 2))) {
         fprintf(stderr, "[trellis] --d3d-mv-* requires --model direct3d and 2-4 views\n");
         return false;
     }

@@ -8,30 +8,16 @@
 #include <stdexcept>
 
 namespace trellis {
-namespace {
-constexpr float empty = -std::numeric_limits<float>::infinity();
-
-void load_image(OrthoView& v, const ViewSpec& spec) {
-    int channels;
-    int& w = v.width;
-    int& h = v.height;
-    if (!stbi_info(spec.image.c_str(), &w, &h, &channels) || w < 4 || h < 4 ||
-        w > 8192 || h > 8192 || int64_t(w)*h > 16777216)
-        throw std::runtime_error("invalid projection image or size: " + spec.image);
-    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> src(
-        stbi_load(spec.image.c_str(), &w, &h, &channels, 4), stbi_image_free);
-    if (!src) throw std::runtime_error("cannot decode " + spec.image);
-    const auto* rgba = src.get();
-    v.quarter = int(spec.az_deg)/90;
+std::vector<uint8_t> foreground_mask(const unsigned char* rgba, int w, int h) {
     // Remove only border-connected white so that metal highlights survive.
     bool use_alpha = false;
     for (int i=0; i<w*h; ++i) use_alpha |= rgba[4*i+3] < 128;
-    v.mask.assign(w*h, 1);
+    std::vector<uint8_t> mask(w*h, 1);
     std::vector<int> queue;
     auto visit = [&](int i) {
         const auto* c = &rgba[4*i];
-        if (v.mask[i] && (use_alpha ? c[3] < 128 : std::min({c[0],c[1],c[2]}) >= 242)) {
-            v.mask[i] = 0;
+        if (mask[i] && (use_alpha ? c[3] < 128 : std::min({c[0],c[1],c[2]}) >= 242)) {
+            mask[i] = 0;
             queue.push_back(i);
         }
     };
@@ -45,7 +31,33 @@ void load_image(OrthoView& v, const ViewSpec& spec) {
         if (i>=w) visit(i-w);
         if (i<w*(h-1)) visit(i+w);
     }
-    if (queue.empty() || queue.size()==v.mask.size())
+    return mask;
+}
+
+namespace {
+constexpr float empty = -std::numeric_limits<float>::infinity();
+
+void load_image(OrthoView& v, const ViewSpec& spec) {
+    int channels;
+    int& w = v.width;
+    int& h = v.height;
+    v.quarter = int(spec.az_deg)/90;
+    if (spec.canvas) {
+        w = h = spec.canvas->side;
+        v.mask.resize(w*h);
+        for (int i=0; i<w*h; ++i) v.mask[i] = spec.canvas->rgba[4*i+3] >= 128;
+        return;
+    }
+    if (!stbi_info(spec.image.c_str(), &w, &h, &channels) || w < 4 || h < 4 ||
+        w > 8192 || h > 8192 || int64_t(w)*h > 16777216)
+        throw std::runtime_error("invalid projection image or size: " + spec.image);
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> src(
+        stbi_load(spec.image.c_str(), &w, &h, &channels, 4), stbi_image_free);
+    if (!src) throw std::runtime_error("cannot decode " + spec.image);
+    const auto* rgba = src.get();
+    v.mask = foreground_mask(rgba,w,h);
+    if (std::find(v.mask.begin(),v.mask.end(),0)==v.mask.end() ||
+        std::find(v.mask.begin(),v.mask.end(),1)==v.mask.end())
         throw std::runtime_error("projection needs foreground on white or transparent background: " + spec.image);
 }
 

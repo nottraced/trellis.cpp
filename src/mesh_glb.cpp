@@ -214,6 +214,10 @@ static std::string normalize_cli_text_utf8(const char* s) {
 #endif
 }
 
+std::string json_cli_string(const std::string& value) {
+    return "\"" + json_escape(normalize_cli_text_utf8(value.c_str())) + "\"";
+}
+
 static std::string asset_copyright_json(const char* copyright) {
     if (!copyright || !copyright[0]) {
         return std::string();
@@ -529,7 +533,7 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
     w_u32(o,(uint32_t)json.size()); w_u32(o,0x4E4F534A); o.insert(o.end(),json.begin(),json.end());
     w_u32(o,(uint32_t)bin.size()); w_u32(o,0x004E4942); o.insert(o.end(),bin.begin(),bin.end());
     FILE* f=fopen(path,"wb"); if(!f) return false;
-    bool ok=fwrite(o.data(),1,o.size(),f)==o.size(); fclose(f); return ok;
+    bool ok=fwrite(o.data(),1,o.size(),f)==o.size(); return fclose(f)==0 && ok;
 }
 
 bool write_ply(const char* path, const float* verts, int64_t V, const int32_t* faces, int64_t F,

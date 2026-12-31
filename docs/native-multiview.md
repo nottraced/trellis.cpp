@@ -38,11 +38,90 @@ Three GGUF models are loaded and freed sequentially (one model resident at a tim
 
 Validation rejects combining `--hy2mv-models` with `--coarse-mesh`, `--coarse-candidate`, `--texture-mesh`, `--refine-mesh`, or `--bg-only`. Views must have `el=0`, unique orthogonal azimuths (`0`, `90`, `180`, `270`), and count `1..4`.
 
+## Automatic sheet pipeline
+
+`--mv-sheet` selects the native CLI pipeline with `--model direct3d` and
+`--hy2mv-models`. Use a separate PBR bundle with `--texture-models` if needed.
+Here is the complete recipe for a four-view SMD bundle and a GPU build.
+
+```bash
+TRELLIS_NO_KV_CACHE=1 trellis-cli --model direct3d --mv-sheet sheet.jpg \
+  --sheet-order front,right,back,left --bg-removal threshold \
+  --hy2mv-models models_hy2mv --hy2mv-seeds 42,43,44,45 \
+  --hy2mv-res 192 --hy2mv-steps 10 --hy2mv-cfg 5 \
+  --models models_direct3d --res 512 --d3d-steps 10 --d3d-cfg 4 \
+  --d3d-mv-steps all --d3d-mv-zbuf soft --d3d-mv-power 8 \
+  --texture-models models_smd_trellis2 --tex-res 1024 --remesh-res 1024 \
+  --tex-steps 4 --mv-texture flow --atlas 4096 --faces 900000 \
+  --normal-map on --webp on --seed 42 --tex-seed 42 --gpu 0 --require-gpu --fa-f32 \
+  --mv-report run.json -o result.glb
+```
+
+| Quadrant in default order | View | Camera azimuth |
+| --- | --- | --- |
+| 1 top left | front | 0° |
+| 2 top right | right | 90° (+X) |
+| 3 bottom left | back | 180° |
+| 4 bottom right | left | 270° (−X) |
+
+List the actual quadrant labels from left to right, then top to bottom. For example,
+`--sheet-order back,front,left,right` places the front camera in quadrant 2.
+Use each name once. Camera names describe the viewer's location. With the camera
+on +X (right), a subject facing +Z points toward the left edge of the side image.
+
+Use even dimensions between 128 and 8192 pixels per axis, up to 16 MiPixels total.
+Show the same full subject at the same scale, upright at elevation zero. Avoid
+perspective changes, shadows, dividers, text and borders. Use alpha (threshold 128)
+or opaque white (border-connected pixels with all channels ≥242).
+The CLI removes small isolated speckles and rejects missing, tiny or edge-touching
+subjects and relative height spreads above 40%. It centers the boxes horizontally
+on a shared square, aligns the baselines and preserves relative scale. Each model
+then applies its own crop. Warnings cover small margins, off-center or fragmented
+masks, small area, height spread above 8%, baseline spread above 6% of cell height,
+opposite-view aspect ratios differing by over 20% and mirrored mask IoU below 0.70.
+These checks cannot establish identity, camera labels or semantic consistency.
+For complex backgrounds, prepare cutouts separately and use manual `--view` inputs.
+
+Sheet defaults are HY2MV r192, 10 steps, CFG 5, seeds `42,43,44,45`, Direct3D
+512 with all 10 steps multi-view, CFG 4, soft visibility and power 8, then
+1024 texture flow (4 steps, 16 forwards) and a 1024 remesh. Override the
+individual settings as in the example. Use 1–32 distinct unsigned 32-bit
+Stage 1 seeds, typically 4–8. The list is independent of `--seed` (Stage 2,
+zero requests a random seed) and `--tex-seed` (defaults to the effective Stage 2
+seed, explicit zero is valid). Set both for repeat runs on the same backend.
+Different platforms may produce different results.
+
+The four HY2MV embeddings are computed once. The sampler and VAE load and
+unload sequentially for each seed. Geometry Ranking evaluates a normalized
+copy against all four masks using the same scorer as `--coarse-candidate`.
+The highest score wins, with ties going to the first seed in list order.
+Only that original Y-up mesh proceeds to Direct3D. Its refined geometry goes
+straight into mesh texture flow in memory, followed by one remesh, QEM, UV
+unwrap and PBR bake. No intermediate images, GLB round trips or external
+runtime scripts are needed. Do not mix sheet input with positional images,
+`--view`, `--hy2mv-seed`, other mesh sources, BiRefNet or geometry-only modes.
+
+Progress goes to stdout and diagnostics to stderr. Optional `--mv-report PATH`
+writes UTF-8 JSON after preparation, ranking updates and subsequent stages.
+Use separate writable paths for report and output. Read the final report after
+process exit. `status` is `prepared`, `ranking`, `geometry`, `texture`, `complete`
+or `error`. The report includes `sheet_order`, canonical `views` with 1-based
+quadrants and half-open cell-local pixel boxes, spreads as fractions, mirrored
+IoUs, `warnings`, effective `hy2mv_seeds`, `seed`, `tex_seed`, `candidates` with
+component metrics and `view_iou` in 0/90/180/270 order, `selected_seed` (best
+so far or null), `output` and `error`. Only a successful exit with `complete`
+indicates a finished model. Exit 2 indicates sheet validation failure. Exit 1
+covers option, model, inference and I/O errors. Early option or path errors
+may prevent report creation.
+
+Run the model-free tests with `cmake --build build --target trellis-test-mv-sheet`
+and `./build/trellis-test-mv-sheet`.
+
 ## Example Commands
 
 Standalone native HY2MV coarse GLB:
 ```bash
-./build/trellis-cli --model hy2mv --hy2mv-models /mnt/e/LLM/trellis-cpp/models_hy2mv \
+./build/trellis-cli --model hy2mv --hy2mv-models models_hy2mv \
   --view front.png:front --view right.png:right --view back.png:back --view left.png:left \
   --hy2mv-steps 10 --hy2mv-cfg 5.0 --hy2mv-res 384 --seed 42 \
   -o out_coarse.glb
@@ -50,7 +129,7 @@ Standalone native HY2MV coarse GLB:
 
 Native HY2MV Stage 1 → Direct3D-V3 Stage 2 → TRELLIS.2 Stage 3 (no intermediate coarse GLB required):
 ```bash
-./build/trellis-cli --model direct3d --hy2mv-models /mnt/e/LLM/trellis-cpp/models_hy2mv \
+./build/trellis-cli --model direct3d --hy2mv-models models_hy2mv \
   --models models_direct3d --texture-models models_smd_trellis2 \
   --view front.png:front --view right.png:right --view back.png:back --view left.png:left \
   --hy2mv-steps 10 --hy2mv-cfg 5.0 --hy2mv-res 384 --seed 42 \
@@ -66,10 +145,10 @@ cmake --build build -j 3 --target \
   trellis-test-hy2mv-vae trellis-test-hy2mv-pipeline \
   trellis-cli trellis-server
 
-./build/trellis-test-hy2mv-dit /mnt/e/LLM/trellis-cpp/models_hy2mv/hy2mv_dit_turbo.gguf -1 4 6 16 32 --check-fa
-./build/trellis-test-hy2mv-encoder /mnt/e/LLM/trellis-cpp/models_hy2mv/hy2mv_dinov2_giant_mv.gguf /mnt/e/LLM/trellis-cpp/out/diag/hy2mv_sheet_test -1 4 40 --check-fa
-./build/trellis-test-hy2mv-vae /mnt/e/LLM/trellis-cpp/models_hy2mv/hy2mv_shape_vae.gguf -1 16 16 8
-./build/trellis-test-hy2mv-pipeline /mnt/e/LLM/trellis-cpp/models_hy2mv /mnt/e/LLM/trellis-cpp/out/diag/hy2mv_sheet_test -1
+./build/trellis-test-hy2mv-dit models_hy2mv/hy2mv_dit_turbo.gguf -1 4 6 16 32 --check-fa
+./build/trellis-test-hy2mv-encoder models_hy2mv/hy2mv_dinov2_giant_mv.gguf views -1 4 40 --check-fa
+./build/trellis-test-hy2mv-vae models_hy2mv/hy2mv_shape_vae.gguf -1 16 16 8
+./build/trellis-test-hy2mv-pipeline models_hy2mv views -1
 ```
 
 ## Limitations

@@ -175,7 +175,7 @@ std::vector<float> normalize_cutout_direct3d(const std::vector<unsigned char>& r
 }
 
 // alpha [W*H] (>0.8 = foreground) -> bbox crop + premultiplied square RGBA uint8.
-static std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H,
+std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H,
                                                   const std::vector<float>& alpha, int& sz, bool reference) {
     int xmin = W, ymin = H, xmax = -1, ymax = -1;
     for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x)
