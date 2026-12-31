@@ -112,6 +112,7 @@ add_library(trellis_core STATIC
   src/hy2mv_dit.cpp
   src/hy2mv_encoder.cpp
   src/hy2mv_vae.cpp
+  src/hy2mv_pipeline.cpp
   src/dual_grid.cpp
   src/preprocess.cpp
   src/uv_bake.cpp
@@ -516,6 +517,10 @@ set_target_properties(trellis-test-hy2mv-encoder PROPERTIES BUILD_RPATH "${GGML_
 add_executable(trellis-test-hy2mv-vae src/test_hy2mv_vae.cpp)
 target_link_libraries(trellis-test-hy2mv-vae PRIVATE trellis_core)
 set_target_properties(trellis-test-hy2mv-vae PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-hy2mv-pipeline src/test_hy2mv_pipeline.cpp)
+target_link_libraries(trellis-test-hy2mv-pipeline PRIVATE trellis_core)
+set_target_properties(trellis-test-hy2mv-pipeline PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-d3dv3-geom src/test_d3dv3_geom.cpp)
 target_link_libraries(trellis-test-d3dv3-geom PRIVATE trellis_core)

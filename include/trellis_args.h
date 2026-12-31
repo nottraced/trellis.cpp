@@ -23,6 +23,7 @@ enum class ModelFamily {
     Trellis,   // TRELLIS.2: cross-attention over every DINOv3 token
     Pixal3D,   // Pixal3D: 5 global tokens + per-token view-aligned projection
     Direct3D,  // Direct3D-V3: sparse surface refiner (optionally textured by TRELLIS.2)
+    HY2MV,     // Hunyuan3D-2mv Turbo: standalone Stage-1 multi-view coarse shape
 };
 
 const char* model_family_name(ModelFamily f);
@@ -165,6 +166,11 @@ struct TrellisParams {
     std::vector<std::string> coarse_candidates;
     bool rank_only = false;
     std::string coarse_mesh;         // optional coarse mesh for Direct3D-V3 (else TRELLIS.2 Stage-1)
+    std::string hy2mv_models;        // optional HY2MV Turbo Stage-1 GGUF dir (direct in-memory -> D3D)
+    int   hy2mv_steps    = 10;       // HY2MV Turbo consistency sampling steps
+    float hy2mv_cfg      = 5.0f;     // HY2MV Turbo guidance scale
+    int   hy2mv_res      = 384;      // HY2MV ShapeVAE octree resolution
+    int64_t hy2mv_seed   = -1;       // -1 inherits run seed
     std::string geom_image;          // optional separate image for Direct3D-V3 geometry conditioning
     int   d3d_steps      = 10;       // Direct3D-V3 flow-matching steps (default 10)
     float d3d_cfg        = 7.0f;     // Direct3D-V3 CFG scale (default 7.0)

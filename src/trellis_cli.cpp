@@ -16,6 +16,7 @@
 #include "shape_encoder.h"
 #include "direct3d_geom.h"
 #include "direct3d_dit.h"
+#include "hy2mv_pipeline.h"
 #include "gguf.h"   // flow_model_resolution: read a flow's config without loading its weights
 #include "ss_decoder.h"
 #include "shape_decoder.h"
@@ -837,6 +838,23 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
             return 1;
         }
         printf("      coarse mesh V=%d F=%d\n", cur_mesh.V(), cur_mesh.F());
+    } else if (!cfg.hy2mv_models.empty()) {
+        const uint32_t hseed = cfg.hy2mv_seed >= 0 ? (uint32_t)cfg.hy2mv_seed : run_seed;
+        printf("[d3d 2/4] generate Stage-1 coarse mesh via native HY2MV Turbo (%s)\n", cfg.hy2mv_models.c_str());
+        trellis::HY2MVPipelineParams hp;
+        hp.models_dir = cfg.hy2mv_models;
+        hp.gpu = gpu;
+        hp.steps = cfg.hy2mv_steps;
+        hp.guidance = cfg.hy2mv_cfg;
+        hp.seed = hseed;
+        hp.octree_resolution = cfg.hy2mv_res;
+        // Direct in-memory Y-up handoff matching GLB coordinates (no intermediate file).
+        cur_mesh = trellis::hy2mv_run_stage1(hp, views);
+        if (cur_mesh.V() == 0 || cur_mesh.F() == 0) {
+            fprintf(stderr, "[d3d] HY2MV Turbo Stage-1 produced an empty mesh\n");
+            return 1;
+        }
+        printf("      HY2MV coarse mesh V=%d F=%d (Y-up direct)\n", cur_mesh.V(), cur_mesh.F());
     } else {
         printf("[d3d 2/4] generate Stage-1 coarse mesh via TRELLIS.2 res-512\n");
         std::mt19937 rng(run_seed);
@@ -1331,6 +1349,33 @@ int trellis_run(const trellis::TrellisParams& settings) {
             (cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512));
         return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, cutout, cut_sz,
                                       retopo_driver, retopo_run, run_seed, t0);
+    }
+
+    // Native HY2MV Turbo standalone Stage-1 coarse GLB mode (--model hy2mv).
+    if (cfg.family == trellis::ModelFamily::HY2MV && !cfg.direct3d) {
+        const std::string hdir = !cfg.hy2mv_models.empty() ? cfg.hy2mv_models : M;
+        const uint32_t hseed = cfg.hy2mv_seed >= 0 ? (uint32_t)cfg.hy2mv_seed : run_seed;
+        trellis::HY2MVPipelineParams hp;
+        hp.models_dir = hdir;
+        hp.gpu = gpu;
+        hp.steps = cfg.hy2mv_steps;
+        hp.guidance = cfg.hy2mv_cfg;
+        hp.seed = hseed;
+        hp.octree_resolution = cfg.hy2mv_res;
+        trellis::Mesh mesh = trellis::hy2mv_run_stage1(hp, views);
+        if (mesh.V() == 0 || mesh.F() == 0) {
+            fprintf(stderr, "[hy2mv] generated an empty mesh\n");
+            return 1;
+        }
+        const trellis::Mesh zup = trellis::hy2mv_yup_to_trellis_zup(mesh);
+        if (!trellis::write_glb(cfg.output.c_str(), zup.verts.data(), zup.V(),
+                                zup.faces.data(), zup.F(), nullptr, hseed,
+                                cfg.copyright.empty() ? nullptr : cfg.copyright.c_str())) {
+            fprintf(stderr, "[hy2mv] failed to write GLB: %s\n", cfg.output.c_str());
+            return 1;
+        }
+        printf("done in %.1fs -> %s (V=%d F=%d)\n", now() - t0, cfg.output.c_str(), mesh.V(), mesh.F());
+        return 0;
     }
 
     // Direct3D-V3 geometry refiner mode (--model direct3d / --direct3d).

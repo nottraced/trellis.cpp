@@ -154,10 +154,40 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         return false;
     }
     const bool direct3d = p.family == ModelFamily::Direct3D || p.direct3d;
-    const int limit = direct3d ? 4 : kMaxViews;
+    const bool use_hy2mv = p.family == ModelFamily::HY2MV || !p.hy2mv_models.empty();
+    const int limit = (direct3d || use_hy2mv) ? 4 : kMaxViews;
     if ((int)v.size() > limit) {
         error = "at most " + std::to_string(limit) + " views are supported (got " + std::to_string(v.size()) + ")";
         return false;
+    }
+    if (use_hy2mv) {
+        if (!p.coarse_mesh.empty() || !p.coarse_candidates.empty()) {
+            error = "--hy2mv-models / --model hy2mv cannot be combined with --coarse-mesh or --coarse-candidate";
+            return false;
+        }
+        if (!p.texture_mesh.empty() || !p.refine_mesh.empty() || p.bg_only) {
+            error = "--hy2mv-models / --model hy2mv cannot be combined with --texture-mesh, --refine-mesh or --bg-only";
+            return false;
+        }
+        bool seen[4] = { false, false, false, false };
+        for (const ViewSpec& s : v) {
+            if (!std::isfinite(s.az_deg) || !std::isfinite(s.el_deg) || std::fabs(s.el_deg) > 0.5f) {
+                error = "HY2MV requires el=0 views with azimuth 0/90/180/270";
+                return false;
+            }
+            float az = std::fmod(s.az_deg, 360.0f);
+            if (az < 0.0f) az += 360.0f;
+            int idx = -1;
+            if (std::fabs(az) <= 0.5f || std::fabs(az - 360.0f) <= 0.5f) idx = 0;
+            else if (std::fabs(az - 270.0f) <= 0.5f) idx = 1;
+            else if (std::fabs(az - 180.0f) <= 0.5f) idx = 2;
+            else if (std::fabs(az - 90.0f) <= 0.5f) idx = 3;
+            if (idx < 0 || seen[idx]) {
+                error = "HY2MV requires unique orthogonal azimuths (0, 90, 180, 270)";
+                return false;
+            }
+            seen[idx] = true;
+        }
     }
     BlendParams bp;
     if (!blend_params_of(p, bp, error)) return false;
@@ -230,6 +260,7 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
 const char* model_family_name(ModelFamily f) {
     if (f == ModelFamily::Pixal3D) return "pixal3d";
     if (f == ModelFamily::Direct3D) return "direct3d";
+    if (f == ModelFamily::HY2MV) return "hy2mv";
     return "trellis";
 }
 
@@ -385,6 +416,11 @@ void print_usage(const char* argv0, bool server) {
         "      --retopo-no-weld-fill  skip initial weld/fill before tetra remesh\n"
         "      --retopo-dual-pbr  decode 1024 PBR for quad export with 512 primary PBR\n"
         "      --retopo-workdir DIR   large intermediates (default .codex/retopo/runs)\n"
+        "      --hy2mv-models DIR  HY2MV Turbo Stage-1 GGUF dir (direct in-memory -> Direct3D Stage 2)\n"
+        "      --hy2mv-steps N     HY2MV Turbo consistency steps (default 10)\n"
+        "      --hy2mv-cfg F       HY2MV Turbo guidance scale (default 5.0)\n"
+        "      --hy2mv-res N       HY2MV ShapeVAE octree resolution 16..512 (default 384)\n"
+        "      --hy2mv-seed N      independent seed for HY2MV Turbo (-1 inherits --seed)\n"
         "      --f32               f32 sparse-conv compute\n"
         "      --fa-f16-kv         experimental DiT F16 K/V + F32 accumulation request\n"
         "      --fa-fast           force F16 K/V + fast accumulation (default on HTP)\n"
@@ -465,7 +501,8 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   if      (std::strcmp(v, "trellis") == 0)  { p.family = ModelFamily::Trellis;  p.direct3d = false; }
                                                   else if (std::strcmp(v, "pixal3d") == 0)  { p.family = ModelFamily::Pixal3D;  p.direct3d = false; }
                                                   else if (std::strcmp(v, "direct3d") == 0) { p.family = ModelFamily::Direct3D; p.direct3d = true;  }
-                                                  else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d|direct3d)\n", v); return false; } }
+                                                  else if (std::strcmp(v, "hy2mv") == 0)    { p.family = ModelFamily::HY2MV;    p.direct3d = false; }
+                                                  else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d|direct3d|hy2mv)\n", v); return false; } }
         else if (a == "--mv-texture") {
             const char* v = need(a.c_str());
             if (!v || std::strcmp(v,"project")) return false;
@@ -511,6 +548,18 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         }
         else if (a == "--rank-only") p.rank_only=true;
         else if (a == "--coarse-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.coarse_mesh = v; }
+        else if (a == "--hy2mv-models")         { const char* v = need(a.c_str()); if (!v || !*v) { fprintf(stderr, "[trellis] --hy2mv-models requires a non-empty directory\n"); return false; } p.hy2mv_models = v; }
+        else if (a == "--hy2mv-steps")          { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.hy2mv_steps) || p.hy2mv_steps <= 0) { fprintf(stderr, "[trellis] --hy2mv-steps must be >= 1\n"); return false; } }
+        else if (a == "--hy2mv-cfg")            { const char* v = need(a.c_str()); if (!v) return false;
+                                                  char* end = nullptr; errno = 0;
+                                                  p.hy2mv_cfg = std::strtof(v, &end);
+                                                  if (end == v || *end || errno == ERANGE || !std::isfinite(p.hy2mv_cfg) || p.hy2mv_cfg < 0.0f) {
+                                                      fprintf(stderr, "[trellis] --hy2mv-cfg must be finite and >= 0\n"); return false;
+                                                  } }
+        else if (a == "--hy2mv-res")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.hy2mv_res) || p.hy2mv_res < 16 || p.hy2mv_res > 512) { fprintf(stderr, "[trellis] --hy2mv-res must be in 16..512\n"); return false; } }
+        else if (a == "--hy2mv-seed")           { const char* v = need(a.c_str()); if (!v) return false;
+                                                  if (std::strcmp(v, "-1") == 0) p.hy2mv_seed = -1;
+                                                  else { uint32_t s = 0; if (!parse_seed(v, s)) { fprintf(stderr, "[trellis] --hy2mv-seed must be -1 or uint32\n"); return false; } p.hy2mv_seed = (int64_t)s; } }
         else if (a == "--geom-image")           { const char* v = need(a.c_str()); if (!v) return false; p.geom_image = v; }
         else if (a == "--d3d-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_steps) || p.d3d_steps <= 0) return false; }
         else if (a == "--d3d-cfg")              { const char* v = need(a.c_str()); if (!v) return false; p.d3d_cfg = (float)atof(v); }
