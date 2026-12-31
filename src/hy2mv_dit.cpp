@@ -327,18 +327,24 @@ void validate_config(const HY2MVConfig& cfg) {
 }
 
 struct HY2MVGraph {
+    // Persistent inputs that survive across sampling steps without gallocr aliasing.
+    ggml_context* persist_ctx = nullptr;
+    ggml_backend_buffer* persist_buf = nullptr;
+    T* context_in = nullptr;
+    T* g_emb_in = nullptr;
+
     ggml_context* ctx = nullptr;
     ggml_cgraph* graph = nullptr;
     T* latents_in = nullptr;
-    T* context_in = nullptr;
     T* t_emb_in = nullptr;
-    T* g_emb_in = nullptr;
     T* output = nullptr;
     GraphExec exec;
 
     explicit HY2MVGraph(const Model& m) : exec(m) {}
     ~HY2MVGraph() {
         if (ctx) ggml_free(ctx);
+        if (persist_buf) ggml_backend_buffer_free(persist_buf);
+        if (persist_ctx) ggml_free(persist_ctx);
     }
 
     HY2MVGraph(const HY2MVGraph&) = delete;
@@ -389,16 +395,23 @@ std::unique_ptr<HY2MVGraph> build_graph(const Model& m, const HY2MVConfig& cfg, 
     }
     ggml_context* c = hg->ctx;
 
+    hg->persist_ctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+    if (!hg->persist_ctx) {
+        throw std::runtime_error("hy2mv_dit: failed to allocate persistent ggml context");
+    }
+    hg->context_in = ggml_new_tensor_2d(hg->persist_ctx, GGML_TYPE_F32, cfg.context_in_dim, n_ctx);
+    if (cfg.guidance_embed) {
+        hg->g_emb_in = ggml_new_tensor_1d(hg->persist_ctx, GGML_TYPE_F32, 256);
+    }
+    hg->persist_buf = ggml_backend_alloc_ctx_tensors(hg->persist_ctx, m.backend);
+    if (!hg->persist_buf) {
+        throw std::runtime_error("hy2mv_dit: failed to allocate persistent input buffer");
+    }
+
     hg->latents_in = ggml_new_tensor_2d(c, GGML_TYPE_F32, cfg.in_channels, n_lat);
     ggml_set_input(hg->latents_in);
-    hg->context_in = ggml_new_tensor_2d(c, GGML_TYPE_F32, cfg.context_in_dim, n_ctx);
-    ggml_set_input(hg->context_in);
     hg->t_emb_in = ggml_new_tensor_1d(c, GGML_TYPE_F32, 256);
     ggml_set_input(hg->t_emb_in);
-    if (cfg.guidance_embed) {
-        hg->g_emb_in = ggml_new_tensor_1d(c, GGML_TYPE_F32, 256);
-        ggml_set_input(hg->g_emb_in);
-    }
 
     T* fa_mask = use_fa ? build_fa_pad_mask(c, L_tot) : nullptr;
 
