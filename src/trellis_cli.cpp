@@ -1348,10 +1348,35 @@ int trellis_run(const trellis::TrellisParams& settings) {
         printf("done in %.1fs -> %s (V=%d F=%d)\n",now()-start,cfg.output.c_str(),mesh.V(),mesh.F());
         return 0;
     }
+    // Standalone arbitrary-mesh texturing mode (--texture-mesh).
+    auto texture_existing_mesh = [&](double t0) {
+        trellis::Mesh mesh;
+        std::string err;
+        if (!trellis::load_mesh(cfg.texture_mesh, mesh, err)) {
+            fprintf(stderr, "[trellis] %s\n", err.c_str());
+            return 1;
+        }
+        trellis::MeshNorm tnorm;
+        if (!trellis::normalize_mesh_trellis(mesh, tnorm)) {
+            fprintf(stderr, "[trellis] --texture-mesh: degenerate mesh: %s\n", cfg.texture_mesh.c_str());
+            return 1;
+        }
+        // A textured GLB duplicates vertices at UV seams. Reconnect coincident
+        // positions before component filtering so individual charts survive.
+        trellis::weld_vertices(mesh.verts, mesh.faces, nullptr, 1e-6f);
+        auto rgb = mesh_cutouts(views, cfg, backend_is_htp(requested_backend));
+        const auto stage = cfg.texture_stage();
+        const int geom_res = cfg.remesh_res ? cfg.remesh_res :
+            (cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512));
+        return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, views, rgb,
+                                      retopo_driver, retopo_run, run_seed, t0);
+    };
+
     if (!cfg.mv_sheet.empty()) {
-        if (!cfg.coarse_mesh.empty() && (aliases(cfg.coarse_mesh,cfg.output) ||
-            (!cfg.mv_report.empty() && aliases(cfg.coarse_mesh,cfg.mv_report))))
-            throw std::invalid_argument("use distinct coarse mesh, GLB and report paths");
+        const auto& input_mesh = cfg.texture_mesh.empty() ? cfg.coarse_mesh : cfg.texture_mesh;
+        if (!input_mesh.empty() && (aliases(input_mesh,cfg.output) ||
+            (!cfg.mv_report.empty() && aliases(input_mesh,cfg.mv_report))))
+            throw std::invalid_argument("use distinct input mesh, GLB and report paths");
         if (cfg.output.empty() || aliases(cfg.mv_sheet,cfg.output) ||
             (!cfg.mv_report.empty() && (aliases(cfg.mv_report,cfg.output) || aliases(cfg.mv_report,cfg.mv_sheet))))
             throw std::invalid_argument("use distinct sheet, GLB and report paths");
@@ -1401,7 +1426,13 @@ int trellis_run(const trellis::TrellisParams& settings) {
         try {
             if (std::getenv("TRELLIS_STOP_AFTER_POST_DUMP") || std::getenv("TRELLIS_DUMP_DUAL_PBR_POST"))
                 throw std::invalid_argument("unset POST stop and dual PBR overrides for --mv-sheet");
-            check_texture_models(cfg);
+            if (cfg.texture) check_texture_models(cfg);
+            if (!cfg.texture_mesh.empty()) {
+                sheet.write(cfg,run_seed,"texture");
+                const int rc=texture_existing_mesh(start);
+                sheet.write(cfg,run_seed,rc ? "error" : "complete",rc ? "texturing failed, see stderr" : "");
+                return rc;
+            }
             const auto need_model = [](const fs::path& path) {
                 if (!fs::is_regular_file(path)) throw std::runtime_error("missing model: "+path.string());
             };
@@ -1479,29 +1510,7 @@ int trellis_run(const trellis::TrellisParams& settings) {
     auto noise = [&](size_t n){ vector<float> v(n); for (auto& x : v) x = randn(rng); return v; };
     double t0 = now();
 
-    // Standalone arbitrary-mesh texturing mode (--texture-mesh).
-    if (!cfg.texture_mesh.empty()) {
-        trellis::Mesh mesh;
-        std::string err;
-        if (!trellis::load_mesh(cfg.texture_mesh, mesh, err)) {
-            fprintf(stderr, "[trellis] %s\n", err.c_str());
-            return 1;
-        }
-        trellis::MeshNorm tnorm;
-        if (!trellis::normalize_mesh_trellis(mesh, tnorm)) {
-            fprintf(stderr, "[trellis] --texture-mesh: degenerate mesh: %s\n", cfg.texture_mesh.c_str());
-            return 1;
-        }
-        // A textured GLB duplicates vertices at UV seams. Reconnect coincident
-        // positions before component filtering so individual charts survive.
-        trellis::weld_vertices(mesh.verts, mesh.faces, nullptr, 1e-6f);
-        auto rgb = mesh_cutouts(views, cfg, backend_is_htp(requested_backend));
-        const auto stage = cfg.texture_stage();
-        const int geom_res = cfg.remesh_res ? cfg.remesh_res :
-            (cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512));
-        return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, views, rgb,
-                                      retopo_driver, retopo_run, run_seed, t0);
-    }
+    if (!cfg.texture_mesh.empty()) return texture_existing_mesh(t0);
 
     // Direct3D-V3 geometry refiner mode (--model direct3d / --direct3d).
     if (cfg.family == trellis::ModelFamily::Direct3D || cfg.direct3d) {

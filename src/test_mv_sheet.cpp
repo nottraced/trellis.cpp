@@ -36,6 +36,19 @@ int main() {
           && cfg.hy2mv_seeds.empty() && cfg.require_mv_flow);
     CHECK(!parse(cfg,{"cli","--model","direct3d","--mv-sheet","sheet.png","--coarse-mesh","one.glb",
                       "--hy2mv-seeds","42,43"}));
+    CHECK(parse(cfg,{"cli","--model","direct3d","--mv-sheet","sheet.png","--coarse-mesh","choice.glb",
+                     "--no-texture"}) && !cfg.texture && !cfg.require_mv_flow && !cfg.remesh_res &&
+          cfg.d3d_mv_steps.size()==10 && cfg.d3d_cfg==4 && cfg.hy2mv_seeds.empty());
+    CHECK(parse(cfg,{"cli","--model","trellis","--mv-sheet","sheet.png","--texture-mesh","clay.glb",
+                     "--mv-texture","flow"}) && cfg.require_mv_flow && cfg.d3d_mv_steps.empty() &&
+          cfg.tex_res==1024 && cfg.remesh_res==1024 && cfg.tex_steps==4 && cfg.hy2mv_seeds.empty());
+    for (const auto& extra : std::vector<std::vector<std::string>>{
+            {"--no-texture"},{"--hy2mv-seeds","42"},{"--coarse-mesh","other.glb"},
+            {"--view","extra.png:90"},{"--d3d-mv-steps","all"}}) {
+        std::vector<std::string> args={"cli","--mv-sheet","sheet.png","--texture-mesh","clay.glb"};
+        args.insert(args.end(),extra.begin(),extra.end());
+        CHECK(!parse(cfg,args));
+    }
     std::vector<std::string> base={"cli","--model","direct3d","--hy2mv-models","dir","--mv-sheet","sheet.jpg"};
     CHECK(parse(cfg,base) && cfg.hy2mv_seeds.size()==4 && cfg.hy2mv_res==192 && !cfg.cascade &&
           cfg.d3d_mv_steps.size()==10 && cfg.tex_res==1024 && cfg.tex_steps==4 && cfg.require_mv_flow);

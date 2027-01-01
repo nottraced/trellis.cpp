@@ -253,3 +253,25 @@ For a single front image use `--model hy2mv --hy2mv-seed 42 --mv-report score.js
 with the usual positional input and output. The report contains the seed and
 `front_iou` (null if no silhouette can be isolated on white or transparency).
 Compare scores only for the same reference. A single view cannot assess the back.
+
+### Independent geometry and texture stages
+
+With a selected HY2MV GLB, pass the original sheet to each stage. The CLI
+runs the same mask cleanup, centering and baseline alignment as the automatic
+pipeline. Geometry-only mode does not load texture models. Texture-only mode
+does not generate candidates or run Direct3D.
+
+```bash
+trellis-cli --model direct3d --models models_direct3d --mv-sheet sheet.png \
+  --coarse-mesh mesh_43.glb --no-texture --res 512 --d3d-steps 10 --d3d-cfg 4 \
+  --d3d-max-tokens 20000 --d3d-mv-steps all --d3d-mv-zbuf soft --d3d-mv-power 8 \
+  --bg-removal threshold --seed 42 --gpu 0 --require-gpu --fa-f32 -o clay.glb
+trellis-cli --model trellis --models models_smd_trellis2 --mv-sheet sheet.png \
+  --texture-mesh clay.glb --res 1024 --tex-res 1024 --remesh-res 1024 \
+  --tex-steps 4 --mv-texture flow --atlas 4096 --faces 900000 --normal-map on \
+  --webp on --bg-removal threshold --seed 42 --tex-seed 42 --gpu 0 --require-gpu --fa-f32 -o final.glb
+```
+
+A clay or normal sheet can guide the geometry stage. Always supply the RGB
+sheet for texturing. Standalone texturing reads, normalizes and welds the
+intermediate GLB, so bitwise equivalence to in-memory handoff is not guaranteed.

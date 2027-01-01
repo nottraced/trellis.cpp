@@ -150,10 +150,12 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
     for (const ViewSpec& s : p.views) v.push_back(s);
     if (!p.mv_sheet.empty()) {
         const bool candidates = p.family == ModelFamily::HY2MV && !p.direct3d;
-        const bool refine = p.direct3d && p.texture && (!p.hy2mv_models.empty() || !p.coarse_mesh.empty());
-        if (!v.empty() || (!candidates && !refine) || p.bg_only || !p.refine_mesh.empty() ||
+        const bool refine = p.direct3d && ((!p.hy2mv_models.empty() && p.texture) || !p.coarse_mesh.empty());
+        const bool bake = p.family == ModelFamily::Trellis && !p.texture_mesh.empty() &&
+                          p.coarse_mesh.empty() && p.hy2mv_models.empty();
+        if (!v.empty() || (!candidates && !refine && !bake) || p.bg_only || !p.refine_mesh.empty() ||
             !p.geom_image.empty() || p.birefnet==1 || p.retopo || !p.dump_post.empty()) {
-            error = "--mv-sheet requires --model hy2mv or textured Direct3D with --hy2mv-models or --coarse-mesh";
+            error = "--mv-sheet requires HY2MV, Direct3D with --hy2mv-models or --coarse-mesh, or TRELLIS with --texture-mesh";
             return false;
         }
         // Validate camera constraints before loading the actual canvases.
@@ -432,10 +434,11 @@ void print_usage(const char* argv0, bool server) {
         "      --retopo-no-weld-fill  skip initial weld/fill before tetra remesh\n"
         "      --retopo-dual-pbr  decode 1024 PBR for quad export with 512 primary PBR\n"
         "      --retopo-workdir DIR   large intermediates (default .codex/retopo/runs)\n"
-        "      --mv-sheet PATH     2x2 PNG/JPEG for Direct3D + HY2MV ranked generation\n"
+        "      --mv-sheet PATH     2x2 PNG/JPEG for ranked generation or individual stages\n"
         "      --sheet-order LIST  row-major quadrant names (default front,right,back,left)\n"
         "      --model hy2mv --mv-sheet FILE -o 'mesh_{seed}.glb'   save ranked candidates only\n"
-        "      --model direct3d --mv-sheet FILE --coarse-mesh PATH   refine the chosen candidate\n"
+        "      --model direct3d --mv-sheet FILE --coarse-mesh PATH   refine chosen mesh (add --no-texture for clay)\n"
+        "      --model trellis --mv-sheet FILE --texture-mesh PATH   texture existing mesh with MV Flow\n"
         "      --hy2mv-seeds LIST  distinct Stage 1 uint32 seeds (default 42,43,44,45)\n"
         "      --mv-report PATH    sheet checks, seed ranking and result as JSON\n"
         "      --hy2mv-models DIR  HY2MV Turbo Stage-1 GGUF dir (direct in-memory -> Direct3D Stage 2)\n"
@@ -736,22 +739,25 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
             return false;
         }
         if (p.sheet_order.empty()) p.sheet_order="front,right,back,left";
-        if (!p.coarse_mesh.empty() && !p.hy2mv_seeds.empty()) {
-            fprintf(stderr,"[trellis] --coarse-mesh already selects a candidate, omit --hy2mv-seeds\n");
+        const bool mesh_input = !p.coarse_mesh.empty() || !p.texture_mesh.empty();
+        if (mesh_input && !p.hy2mv_seeds.empty()) {
+            fprintf(stderr,"[trellis] omit --hy2mv-seeds with an existing mesh\n");
             return false;
         }
-        if (p.coarse_mesh.empty() && p.hy2mv_seeds.empty()) p.hy2mv_seeds={42,43,44,45};
+        if (!mesh_input && p.hy2mv_seeds.empty()) p.hy2mv_seeds={42,43,44,45};
         if (!hy_res) p.hy2mv_res=192;
         if (p.family == ModelFamily::HY2MV) {
             if (p.hy2mv_seeds.size()>1 && p.output.find("{seed}")==std::string::npos) {
                 fprintf(stderr,"[trellis] multiple HY2MV outputs require {seed} in -o PATH\n");
                 return false;
             }
-        } else {
+        } else if (p.direct3d) {
             if (!p.res_explicit) p.set_res(512);
             if (!mv_steps) mv_steps="all";
             if (!d3d_cfg) p.d3d_cfg=4;
             if (p.d3d_mv_zbuf==ZBufMode::Environment) p.d3d_mv_zbuf=ZBufMode::Soft;
+        }
+        if (p.family != ModelFamily::HY2MV && p.texture) {
             if (p.tex_res<0) p.tex_res=1024;
             if (!p.remesh_res) p.remesh_res=1024;
             if (!p.tex_steps && !p.steps) p.tex_steps=4;
