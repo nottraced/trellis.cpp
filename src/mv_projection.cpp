@@ -164,7 +164,9 @@ bool valid_projection_views(const std::vector<ViewSpec>& views, std::string& err
 std::vector<OrthoView> project_views(const std::vector<ViewSpec>& views,
                                     const std::vector<float>& xyz, const std::vector<int32_t>& faces) {
     std::string err;
-    if (!valid_projection_views(views,err)) throw std::invalid_argument(err);
+    // Single-image ranking measures only the frontal silhouette.
+    const bool front = views.size()==1 && views[0].az_deg==0 && views[0].el_deg==0;
+    if (!front && !valid_projection_views(views,err)) throw std::invalid_argument(err);
     if (xyz.empty() || xyz.size()%3 || faces.empty() || faces.size()%3 ||
         std::any_of(faces.begin(),faces.end(),[&](int i){return size_t(i)>=xyz.size()/3;}) ||
         !std::all_of(xyz.begin(),xyz.end(),[](float f){return std::isfinite(f) && std::abs(f)<=2;}))

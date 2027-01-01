@@ -53,6 +53,8 @@
 #include <chrono>
 #include <set>
 #include <array>
+#include <iomanip>
+#include <locale>
 #include <cmath>
 #include <stdexcept>
 #include <cctype>
@@ -805,6 +807,16 @@ static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trelli
                                 /*allow_untextured_fallback=*/false);
 }
 
+static trellis::HY2MVPipelineParams coarse_params(const trellis::TrellisParams& cfg) {
+    trellis::HY2MVPipelineParams hp;
+    hp.models_dir = cfg.hy2mv_models.empty() ? cfg.models : cfg.hy2mv_models;
+    hp.gpu = cfg.gpu;
+    hp.steps = cfg.hy2mv_steps;
+    hp.guidance = cfg.hy2mv_cfg;
+    hp.octree_resolution = cfg.hy2mv_res;
+    return hp;
+}
+
 // Run Direct3D-V3 sparse voxel geometry pipeline (+ optional TRELLIS.2 PBR texturing).
 static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
                                  const vector<trellis::ViewSpec>& views,
@@ -854,13 +866,8 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
     } else if (!cfg.hy2mv_models.empty()) {
         const uint32_t hseed = cfg.hy2mv_seed >= 0 ? (uint32_t)cfg.hy2mv_seed : run_seed;
         printf("[d3d 2/4] generate Stage-1 coarse mesh via native HY2MV Turbo (%s)\n", cfg.hy2mv_models.c_str());
-        trellis::HY2MVPipelineParams hp;
-        hp.models_dir = cfg.hy2mv_models;
-        hp.gpu = gpu;
-        hp.steps = cfg.hy2mv_steps;
-        hp.guidance = cfg.hy2mv_cfg;
+        auto hp = coarse_params(cfg);
         hp.seed = hseed;
-        hp.octree_resolution = cfg.hy2mv_res;
         // Direct in-memory Y-up handoff matching GLB coordinates (no intermediate file).
         if (sheet) {
             trellis::hy2mv_candidates(hp, views, cfg.hy2mv_seeds, [&](uint32_t seed, trellis::Mesh candidate) {
@@ -1142,6 +1149,16 @@ static void check_texture_models(const trellis::TrellisParams& cfg) {
     }
 }
 
+// Keep the generated Y-up mesh intact for ranking. GLB export expects Z-up input.
+static void save_hy2mv(const trellis::Mesh& mesh, const std::string& path, uint32_t seed,
+                       const std::string& copyright) {
+    if (!mesh.V() || !mesh.F()) throw std::runtime_error("empty HY2MV mesh");
+    const auto zup = trellis::hy2mv_yup_to_trellis_zup(mesh);
+    if (!trellis::write_glb(path.c_str(), zup.verts.data(), zup.V(), zup.faces.data(), zup.F(),
+                            nullptr, seed, copyright.empty() ? nullptr : copyright.c_str()))
+        throw std::runtime_error("cannot write HY2MV candidate: "+path);
+}
+
 int trellis_run(const trellis::TrellisParams& settings) {
     auto cfg = settings;
     trellis::ShapeCheckpoint checkpoint;
@@ -1299,11 +1316,42 @@ int trellis_run(const trellis::TrellisParams& settings) {
         if (cfg.rank_only) return 0;
         cfg.coarse_candidates.clear();
     }
+    auto aliases = [](const fs::path& a, const fs::path& b) {
+        return fs::absolute(a).lexically_normal()==fs::absolute(b).lexically_normal() ||
+               (fs::exists(a) && fs::exists(b) && fs::equivalent(a,b));
+    };
+    if (cfg.family == trellis::ModelFamily::HY2MV && cfg.mv_sheet.empty()) {
+        auto hp = coarse_params(cfg);
+        hp.seed = cfg.hy2mv_seed >= 0 ? uint32_t(cfg.hy2mv_seed) : run_seed;
+        const double start=now();
+        if (!cfg.mv_report.empty() && (views.size()!=1 || views[0].az_deg!=0 ||
+            aliases(cfg.mv_report,views[0].image) || aliases(cfg.mv_report,cfg.output)))
+            throw std::invalid_argument("single-view report requires a front image and distinct paths");
+        auto mesh=trellis::hy2mv_run_stage1(hp,views);
+        save_hy2mv(mesh,cfg.output,hp.seed,cfg.copyright);
+        if (!cfg.mv_report.empty()) {
+            // A photo without a separable mask is still a valid single-view input.
+            // Report no score rather than inventing side views or losing the GLB.
+            std::ofstream out(cfg.mv_report,std::ios::binary);
+            out.imbue(std::locale::classic());
+            out << "{\"seed\":" << hp.seed << ",\"front_iou\":";
+            try {
+                auto quality=trellis::measure_mesh(mesh,views);
+                out << std::setprecision(9) << quality.mean_iou;
+            } catch (const std::runtime_error& e) {
+                out << "null,\"warning\":" << trellis::json_cli_string(e.what());
+            }
+            out << "}\n";
+            out.close();
+            if (!out) throw std::runtime_error("cannot write --mv-report: "+cfg.mv_report);
+        }
+        printf("done in %.1fs -> %s (V=%d F=%d)\n",now()-start,cfg.output.c_str(),mesh.V(),mesh.F());
+        return 0;
+    }
     if (!cfg.mv_sheet.empty()) {
-        auto aliases = [](const fs::path& a, const fs::path& b) {
-            return fs::absolute(a).lexically_normal()==fs::absolute(b).lexically_normal() ||
-                   (fs::exists(a) && fs::exists(b) && fs::equivalent(a,b));
-        };
+        if (!cfg.coarse_mesh.empty() && (aliases(cfg.coarse_mesh,cfg.output) ||
+            (!cfg.mv_report.empty() && aliases(cfg.coarse_mesh,cfg.mv_report))))
+            throw std::invalid_argument("use distinct coarse mesh, GLB and report paths");
         if (cfg.output.empty() || aliases(cfg.mv_sheet,cfg.output) ||
             (!cfg.mv_report.empty() && (aliases(cfg.mv_report,cfg.output) || aliases(cfg.mv_report,cfg.mv_sheet))))
             throw std::invalid_argument("use distinct sheet, GLB and report paths");
@@ -1317,6 +1365,34 @@ int trellis_run(const trellis::TrellisParams& settings) {
             fprintf(stderr,"[sheet] %s\n",e.what());
             return 2;
         }
+        if (cfg.family == trellis::ModelFamily::HY2MV) {
+            const auto output_for = [&](uint32_t seed) {
+                std::string file=cfg.output;
+                const auto token=file.find("{seed}");
+                if (token!=std::string::npos) file.replace(token,6,std::to_string(seed));
+                return file;
+            };
+            for (auto seed : cfg.hy2mv_seeds) {
+                const auto path=output_for(seed);
+                if (fs::exists(path) || (!cfg.mv_report.empty() && aliases(path,cfg.mv_report)))
+                    throw std::invalid_argument("candidate path in use: "+path);
+            }
+            sheet.write(cfg,run_seed,"prepared");
+            try {
+                trellis::hy2mv_candidates(coarse_params(cfg),views,cfg.hy2mv_seeds,
+                    [&](uint32_t seed, trellis::Mesh mesh) {
+                        auto quality=trellis::measure_mesh(mesh,views);
+                        save_hy2mv(mesh,output_for(seed),seed,cfg.copyright);
+                        sheet.consider(quality);
+                        sheet.write(cfg,run_seed,"ranking");
+                    });
+                sheet.write(cfg,run_seed,"complete");
+                return 0;
+            } catch (const std::exception& e) {
+                sheet.write(cfg,run_seed,"error",e.what());
+                throw;
+            }
+        }
         sheet.write(cfg,run_seed,"prepared");
         // A newly created report may resolve to the output through a directory
         // symlink or case folding on Windows.
@@ -1329,8 +1405,10 @@ int trellis_run(const trellis::TrellisParams& settings) {
             const auto need_model = [](const fs::path& path) {
                 if (!fs::is_regular_file(path)) throw std::runtime_error("missing model: "+path.string());
             };
-            for (const char* file : {"hy2mv_dinov2_giant_mv.gguf","hy2mv_dit_turbo.gguf","hy2mv_shape_vae.gguf"})
-                need_model(fs::path(cfg.hy2mv_models)/file);
+            if (cfg.coarse_mesh.empty()) {
+                for (const char* file : {"hy2mv_dinov2_giant_mv.gguf","hy2mv_dit_turbo.gguf","hy2mv_shape_vae.gguf"})
+                    need_model(fs::path(cfg.hy2mv_models)/file);
+            } else sheet.write(cfg,run_seed,"geometry");
             need_model(fs::path(cfg.models)/"dinov3_vithplus.gguf");
             for (int res : {512,1024,1536}) if (res<=cfg.hr_res)
                 need_model(fs::path(cfg.models)/("d3dv3_"+std::to_string(res)+".gguf"));
@@ -1423,33 +1501,6 @@ int trellis_run(const trellis::TrellisParams& settings) {
             (cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512));
         return texture_arbitrary_mesh(std::move(mesh), geom_res, stage, views, rgb,
                                       retopo_driver, retopo_run, run_seed, t0);
-    }
-
-    // Native HY2MV Turbo standalone Stage-1 coarse GLB mode (--model hy2mv).
-    if (cfg.family == trellis::ModelFamily::HY2MV && !cfg.direct3d) {
-        const std::string hdir = !cfg.hy2mv_models.empty() ? cfg.hy2mv_models : M;
-        const uint32_t hseed = cfg.hy2mv_seed >= 0 ? (uint32_t)cfg.hy2mv_seed : run_seed;
-        trellis::HY2MVPipelineParams hp;
-        hp.models_dir = hdir;
-        hp.gpu = gpu;
-        hp.steps = cfg.hy2mv_steps;
-        hp.guidance = cfg.hy2mv_cfg;
-        hp.seed = hseed;
-        hp.octree_resolution = cfg.hy2mv_res;
-        trellis::Mesh mesh = trellis::hy2mv_run_stage1(hp, views);
-        if (mesh.V() == 0 || mesh.F() == 0) {
-            fprintf(stderr, "[hy2mv] generated an empty mesh\n");
-            return 1;
-        }
-        const trellis::Mesh zup = trellis::hy2mv_yup_to_trellis_zup(mesh);
-        if (!trellis::write_glb(cfg.output.c_str(), zup.verts.data(), zup.V(),
-                                zup.faces.data(), zup.F(), nullptr, hseed,
-                                cfg.copyright.empty() ? nullptr : cfg.copyright.c_str())) {
-            fprintf(stderr, "[hy2mv] failed to write GLB: %s\n", cfg.output.c_str());
-            return 1;
-        }
-        printf("done in %.1fs -> %s (V=%d F=%d)\n", now() - t0, cfg.output.c_str(), mesh.V(), mesh.F());
-        return 0;
     }
 
     // Direct3D-V3 geometry refiner mode (--model direct3d / --direct3d).

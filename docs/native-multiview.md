@@ -233,3 +233,23 @@ cmake --build build-cpu -j3 --target trellis-cli trellis-server post-replay \
 The smoke uses 32×32 DINO inputs, four synthetic shape tokens and real texture
 flow weights. It substitutes front for the rear condition and checks the latent
 response. It does not evaluate decoded PBR quality or GPU memory.
+
+### Manual selection between Stage 1 and refinement
+
+Use the same sheet and order for both calls. Stage 1 encodes once, exports
+each coarse GLB, and records the recommendation in the ranking report. A
+multi-seed output needs a literal `{seed}` placeholder. Use fresh filenames.
+The second call loads the chosen GLB and bypasses HY2MV entirely.
+
+```sh
+trellis-cli --model hy2mv --models models_hy2mv --mv-sheet sheet.png \
+  --hy2mv-seeds 42,43,44 --mv-report ranking.json -o 'candidate_{seed}.glb'
+trellis-cli --model direct3d --models models_direct3d --mv-sheet sheet.png \
+  --coarse-mesh candidate_43.glb --texture-models models_smd_trellis2 \
+  --mv-report finish.json -o result.glb
+```
+
+For a single front image use `--model hy2mv --hy2mv-seed 42 --mv-report score.json`
+with the usual positional input and output. The report contains the seed and
+`front_iou` (null if no silhouette can be isolated on white or transparency).
+Compare scores only for the same reference. A single view cannot assess the back.

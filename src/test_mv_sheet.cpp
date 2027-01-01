@@ -28,6 +28,14 @@ int main() {
     CHECK(parse(cfg,{"cli","--model","direct3d","--hy2mv-models","dir","--view","f:0","--view","b:180",
                      "--hy2mv-seed","123"}) && cfg.hy2mv_seed==123 && cfg.hy2mv_seeds.empty() && cfg.hy2mv_res==384);
     CHECK(!parse(cfg,{"cli","image.png","--hy2mv-seeds","42,43"}));
+    CHECK(parse(cfg,{"cli","front.png","--model","hy2mv","--mv-report","score.json"}));
+    CHECK(parse(cfg,{"cli","--model","hy2mv","--mv-sheet","sheet.png","--hy2mv-seeds","0,42",
+                     "--no-texture","-o","candidate_{seed}.glb"}) && cfg.hy2mv_seeds.size()==2);
+    CHECK(!parse(cfg,{"cli","--model","hy2mv","--mv-sheet","sheet.png","-o","one.glb"}));
+    CHECK(parse(cfg,{"cli","--model","direct3d","--mv-sheet","sheet.png","--coarse-mesh","choice.glb"})
+          && cfg.hy2mv_seeds.empty() && cfg.require_mv_flow);
+    CHECK(!parse(cfg,{"cli","--model","direct3d","--mv-sheet","sheet.png","--coarse-mesh","one.glb",
+                      "--hy2mv-seeds","42,43"}));
     std::vector<std::string> base={"cli","--model","direct3d","--hy2mv-models","dir","--mv-sheet","sheet.jpg"};
     CHECK(parse(cfg,base) && cfg.hy2mv_seeds.size()==4 && cfg.hy2mv_res==192 && !cfg.cascade &&
           cfg.d3d_mv_steps.size()==10 && cfg.tex_res==1024 && cfg.tex_steps==4 && cfg.require_mv_flow);
@@ -88,6 +96,7 @@ int main() {
               {0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4, 2,3,7, 2,7,6, 1,2,6, 1,6,5, 3,0,4, 3,4,7}};
     const auto original=mesh.verts;
     const auto good=measure_mesh(mesh,views);
+    CHECK(measure_mesh(mesh,{views.front()}).mean_iou==good.view_iou[0]);
     CHECK(good.min_iou>.9f && mesh.verts==original);
     const auto obj=(dir/"mesh.obj").string();
     std::ofstream out(obj);

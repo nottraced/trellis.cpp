@@ -149,10 +149,11 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
     if (!p.image.empty()) v.push_back(ViewSpec{ p.image, 0.0f, 0.0f });
     for (const ViewSpec& s : p.views) v.push_back(s);
     if (!p.mv_sheet.empty()) {
-        if (!v.empty() || !p.direct3d || p.hy2mv_models.empty() || !p.texture ||
+        const bool candidates = p.family == ModelFamily::HY2MV && !p.direct3d;
+        const bool refine = p.direct3d && p.texture && (!p.hy2mv_models.empty() || !p.coarse_mesh.empty());
+        if (!v.empty() || (!candidates && !refine) || p.bg_only || !p.refine_mesh.empty() ||
             !p.geom_image.empty() || p.birefnet==1 || p.retopo || !p.dump_post.empty()) {
-            error = "--mv-sheet requires textured --model direct3d with --hy2mv-models, without "
-                    "image, --view, --geom-image, BiRefNet, --retopo or --dump-post";
+            error = "--mv-sheet requires --model hy2mv or textured Direct3D with --hy2mv-models or --coarse-mesh";
             return false;
         }
         // Validate camera constraints before loading the actual canvases.
@@ -433,6 +434,8 @@ void print_usage(const char* argv0, bool server) {
         "      --retopo-workdir DIR   large intermediates (default .codex/retopo/runs)\n"
         "      --mv-sheet PATH     2x2 PNG/JPEG for Direct3D + HY2MV ranked generation\n"
         "      --sheet-order LIST  row-major quadrant names (default front,right,back,left)\n"
+        "      --model hy2mv --mv-sheet FILE -o 'mesh_{seed}.glb'   save ranked candidates only\n"
+        "      --model direct3d --mv-sheet FILE --coarse-mesh PATH   refine the chosen candidate\n"
         "      --hy2mv-seeds LIST  distinct Stage 1 uint32 seeds (default 42,43,44,45)\n"
         "      --mv-report PATH    sheet checks, seed ranking and result as JSON\n"
         "      --hy2mv-models DIR  HY2MV Turbo Stage-1 GGUF dir (direct in-memory -> Direct3D Stage 2)\n"
@@ -733,17 +736,28 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
             return false;
         }
         if (p.sheet_order.empty()) p.sheet_order="front,right,back,left";
-        if (p.hy2mv_seeds.empty()) p.hy2mv_seeds={42,43,44,45};
+        if (!p.coarse_mesh.empty() && !p.hy2mv_seeds.empty()) {
+            fprintf(stderr,"[trellis] --coarse-mesh already selects a candidate, omit --hy2mv-seeds\n");
+            return false;
+        }
+        if (p.coarse_mesh.empty() && p.hy2mv_seeds.empty()) p.hy2mv_seeds={42,43,44,45};
         if (!hy_res) p.hy2mv_res=192;
-        if (!p.res_explicit) p.set_res(512);
-        if (!mv_steps) mv_steps="all";
-        if (!d3d_cfg) p.d3d_cfg=4;
-        if (p.d3d_mv_zbuf==ZBufMode::Environment) p.d3d_mv_zbuf=ZBufMode::Soft;
-        if (p.tex_res<0) p.tex_res=1024;
-        if (!p.remesh_res) p.remesh_res=1024;
-        if (!p.tex_steps && !p.steps) p.tex_steps=4;
-        p.require_mv_flow=true;
-    } else if (!p.sheet_order.empty() || !p.mv_report.empty() || !p.hy2mv_seeds.empty()) {
+        if (p.family == ModelFamily::HY2MV) {
+            if (p.hy2mv_seeds.size()>1 && p.output.find("{seed}")==std::string::npos) {
+                fprintf(stderr,"[trellis] multiple HY2MV outputs require {seed} in -o PATH\n");
+                return false;
+            }
+        } else {
+            if (!p.res_explicit) p.set_res(512);
+            if (!mv_steps) mv_steps="all";
+            if (!d3d_cfg) p.d3d_cfg=4;
+            if (p.d3d_mv_zbuf==ZBufMode::Environment) p.d3d_mv_zbuf=ZBufMode::Soft;
+            if (p.tex_res<0) p.tex_res=1024;
+            if (!p.remesh_res) p.remesh_res=1024;
+            if (!p.tex_steps && !p.steps) p.tex_steps=4;
+            p.require_mv_flow=true;
+        }
+    } else if (!p.sheet_order.empty() || (!p.mv_report.empty() && p.family!=ModelFamily::HY2MV) || !p.hy2mv_seeds.empty()) {
         fprintf(stderr,"[trellis] --sheet-order, --hy2mv-seeds and --mv-report require --mv-sheet\n");
         return false;
     }
